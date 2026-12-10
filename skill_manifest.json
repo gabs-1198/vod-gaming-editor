@@ -1,0 +1,11 @@
+{
+  "name": "vod-gaming-editor",
+  "version": "1.0.0",
+  "global_skill_dir": "C:\\Users\\Usuario\\.agents\\skills\\vod-gaming-editor",
+  "sync_files": [
+    "SKILL.md",
+    "references/pipeline-modes.md",
+    "references/token-optimization.md",
+    "scripts/run_editor.ps1"
+  ]
+}
