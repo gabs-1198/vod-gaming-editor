@@ -16,7 +16,12 @@ Pipeline multi-agente otimizado para **máxima velocidade** e **economia extrema
 5. **[Core 2] `vertical_editor.py`**:
    - Edita **somente clipes aprovados** para `1080x1920` (com ou sem facecam) **sem legenda** (`*_vertical.mp4`), usando NVENC quando disponível e aplicando automaticamente o preset visual do jogo (`--game lol | valorant | deadlock`).
 6. **[Core 3] `subtitle_sync.py`**:
-   - Roda **sempre depois** do Editor Vertical sobre o `*_vertical.mp4`, garantindo sincronia exata entre áudio e legenda mesmo após cortes de tempo morto (`*_final.mp4`), com tipografia/posição própria por jogo.
+   - Roda **sempre depois** do Editor Vertical sobre o `*_vertical.mp4`, garantindo sincronia exata entre áudio e legenda mesmo após cortes de tempo morto (`*_final.mp4`), com destaque karaoke palavra-a-palavra, filtro de *fillers*, tipografia/posição na safe-area (≥280px na base) e exportação automática de sidecar `.srt` e `.vtt`.
+7. **[Core 4] `quality_verifier.py` (0 tokens)**:
+   - Valida automaticamente cada clipe produzido (resolução `1080x1920`, áudio, duração) e gera um contact sheet `*_verify.jpg` de 4 frames (desativável com `--no-verify`).
+8. **Auto-Melhoria (`prompt_registry.py`, `log-metrics`, `self-improve`)**:
+   - Permite rejeitar clipes com tags de falha (`review --reject <ids> --tags ...`), registrar métricas pós-publicação (`log-metrics`) e evoluir/reverter prompts versionados (`self-improve --apply`, `prompt-history`, `prompt-rollback`).
+   - Áudio normalizado automaticamente para `-14 LUFS` no Editor Vertical (desativável com `--no-loudnorm`).
 
 ## Presets Automáticos por Jogo (`--game`)
 
@@ -53,6 +58,12 @@ python main.py format-clip "D:\clipes\jogada_pronta.mp4" --layout gameplay_blurr
 # 7. Apenas legendar um clipe existente (sem recorte vertical) ou detectar layout
 python main.py subtitle-clip "D:\clipes\clipe_vertical.mp4" --llm-captions
 python main.py detect-layout "D:\vods\gameplay.mp4"
+
+# 8. Feedback, metricas pos-publicacao e auto-melhoria de prompts
+python main.py review --reject 4 --tags gancho_fraco,legenda_ruim --note "Demorou para comecar"
+python main.py log-metrics --clip-id 1 --platform tiktok --views 15000 --likes 900 --completion 68.5
+python main.py self-improve --apply
+python main.py prompt-history --agent vod_watcher
 ```
 
 ## Interface Interativa no PowerShell

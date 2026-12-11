@@ -127,6 +127,7 @@ def edit_approved_clip(
     fps: int = 30,
     game: str = "generic",
     preset: GameEditPreset | None = None,
+    normalize_audio: bool = True,
 ) -> Path:
     """Edita um clipe aprovado para vertical 1080x1920 SEM legendas (0 tokens)."""
     active_preset = preset or get_game_preset(game)
@@ -163,8 +164,9 @@ def edit_approved_clip(
             v_labels.append(f"[tv{idx}]")
         if info.has_audio:
             trim_parts.append(f"{''.join(v_labels)}concat=n={len(rel_keeps)}:v=1:a=0[basev]")
+            loud_filter = ",loudnorm=I=-14:TP=-1.5:LRA=11" if normalize_audio else ""
             trim_parts.append(
-                f"{''.join(a_labels)}concat=n={len(rel_keeps)}:v=0:a=1,loudnorm=I=-14:TP=-1.5:LRA=11[basea]"
+                f"{''.join(a_labels)}concat=n={len(rel_keeps)}:v=0:a=1{loud_filter}[basea]"
             )
             audio_map = "[basea]"
             audio_filter = []
@@ -177,7 +179,7 @@ def edit_approved_clip(
     else:
         filter_complex = _build_vertical_graph("0:v", layout_plan, src_w, src_h, preset=active_preset)
         audio_map = "0:a?" if info.has_audio else None
-        audio_filter = ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"] if info.has_audio else []
+        audio_filter = ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"] if (info.has_audio and normalize_audio) else []
 
     def _run_cmd(codec_args: list[str]) -> subprocess.CompletedProcess[str]:
         cmd = [

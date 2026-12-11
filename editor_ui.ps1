@@ -319,6 +319,7 @@ function Show-Header {
     Write-Host "  [14] Rodar Testes Unitarios                  (unittest)"
     Write-Host "  [15] Abrir Pasta output\ e Ver Status/Log"
     Write-Host "  [16] Ver Presets de Edicao por Jogo          (game_presets)"
+    Write-Host "  [17] Metricas e Auto-Melhoria de Agentes     (log-metrics / self-improve)"
     Write-Host ""
     Write-Host "  [C] Trocar caminho do clipe   |   [0] Sair" -ForegroundColor DarkCyan
     Write-Host "==================================================================" -ForegroundColor Cyan
@@ -636,6 +637,22 @@ while ($true) {
             }
             Write-Host ""
             Read-Host "Pressione Enter para voltar ao menu"
+        }
+        "17" {
+            $subAct = Read-Choice -Title "Acao de feedback e evolucao:" -Options @("Rodar diagnostico (self-improve)", "Aplicar evolucao de prompts (self-improve --apply)", "Registrar metricas pos-publicacao (log-metrics)") -DefaultIndex 0
+            if ($subAct -like "*log-metrics*") {
+                $cid = Read-Default -Prompt "ID do clipe (--clip-id)" -Default "1"
+                $plat = Read-Default -Prompt "Plataforma (--platform)" -Default "tiktok"
+                $views = Read-Default -Prompt "Views" -Default "0"
+                $likes = Read-Default -Prompt "Likes" -Default "0"
+                $shares = Read-Default -Prompt "Shares" -Default "0"
+                $comp = Read-Default -Prompt "Completion %" -Default "0.0"
+                Invoke-EditorCommand -CliArgs @("log-metrics", "--clip-id", $cid, "--platform", $plat, "--views", $views, "--likes", $likes, "--shares", $shares, "--completion", $comp) -Label "Registrando Metricas (log-metrics)"
+            } elseif ($subAct -like "*--apply*") {
+                Invoke-EditorCommand -CliArgs @("self-improve", "--apply") -Label "Aplicando Auto-Melhoria (self-improve --apply)"
+            } else {
+                Invoke-EditorCommand -CliArgs @("self-improve") -Label "Diagnostico de Auto-Melhoria (self-improve)"
+            }
         }
         "C" {
             $activeClip = Prompt-ClipPath

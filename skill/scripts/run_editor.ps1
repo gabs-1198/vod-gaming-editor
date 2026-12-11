@@ -14,7 +14,12 @@ if (Test-Path $LocalPython) {
 } elseif (Test-Path $SharedPython) {
     $PythonExe = $SharedPython
 } else {
-    throw "Nenhum ambiente Python (.venv) encontrado em $LocalPython ou $SharedPython"
+    $SysPy = Get-Command python -ErrorAction SilentlyContinue
+    if ($SysPy) {
+        $PythonExe = $SysPy.Source
+    } else {
+        throw "Nenhum ambiente Python (.venv ou PATH) encontrado em $LocalPython ou $SharedPython"
+    }
 }
 
 Push-Location $EngineRoot

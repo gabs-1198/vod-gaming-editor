@@ -18,16 +18,23 @@ from agents.dead_time_cutter import (
 )
 from agents.layout_detector import detect_vod_layout
 from agents.match_splitter import split_matches
+from agents.quality_verifier import verify_rendered_clip
 from agents.subtitle_sync import sync_and_burn_subtitles
 from agents.vertical_editor import edit_approved_clip
 from agents.vod_watcher import watch_vod_and_find_clips
 from config import BASE_DIR, Settings, setup_logging
 from core.game_presets import get_game_preset
 from core.media import probe_video
+from core.prompt_registry import (
+    analyze_feedback_and_improve,
+    get_prompt_history,
+    rollback_prompt_version,
+)
 from core.skill_manager import sync_skill
 from db import (
     approve_clips,
     compute_vod_id,
+    get_agent_run_stats,
     get_clip,
     get_token_stats,
     get_vod,
@@ -36,6 +43,8 @@ from db import (
     insert_clip,
     list_clips,
     list_matches,
+    log_clip_metrics,
+    reject_clips,
     update_clip_status,
     upsert_vod,
 )
@@ -76,6 +85,8 @@ def _produce_approved_clips(
     llm_captions: bool = False,
     skip_subtitles: bool = False,
     watermark: str | None = None,
+    normalize_audio: bool = True,
+    verify_output: bool = True,
 ) -> list[Path]:
     approved = list_clips(settings.db_path, vod_id=vod_id, status="approved")
     if clip_ids is not None:
@@ -155,8 +166,11 @@ def _produce_approved_clips(
             keep_segments=keep_segs,
             game=clip_game,
             preset=preset,
+            normalize_audio=normalize_audio,
         )
         if skip_subtitles:
+            if verify_output:
+                verify_rendered_clip(vertical_mp4, settings)
             produced.append(vertical_mp4)
             console.print(f"[green]Clipe #{clip['id']} formatado (sem legenda):[/green] {vertical_mp4}")
             continue
@@ -170,6 +184,10 @@ def _produce_approved_clips(
             layout_mode=layout_plan.layout_mode,
             watermark=watermark,
         )
+        if verify_output:
+            vr = verify_rendered_clip(final_mp4, settings)
+            if not vr.passed:
+                console.print(f"[yellow]Aviso de verificacao no clipe #{clip['id']}:[/yellow] {', '.join(vr.issues)}")
         produced.append(final_mp4)
         console.print(f"[green]Clipe #{clip['id']} finalizado:[/green] {final_mp4}")
     return produced
@@ -246,6 +264,8 @@ def cmd_process(args: argparse.Namespace, settings: Settings) -> int:
             llm_captions=args.llm_captions,
             skip_subtitles=args.no_subtitles,
             watermark=args.watermark,
+            normalize_audio=not args.no_loudnorm,
+            verify_output=not args.no_verify,
         )
     elif candidates:
         if args.cut_dead_time:
@@ -327,6 +347,12 @@ def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
+    if args.reject_ids:
+        tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+        count = reject_clips(settings.db_path, [int(x) for x in args.reject_ids], tags=tags, note=args.note or "")
+        console.print(f"[yellow]{count} clipe(s) rejeitado(s) (tags={tags or ['nenhuma']}).[/yellow]")
+        return 0
+
     clips = list_clips(settings.db_path, vod_id=args.vod_id, status=args.status)
     if not clips:
         console.print("[yellow]Nenhum clipe encontrado para revisao.[/yellow]")
@@ -347,7 +373,10 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
         if ans == "a":
             update_clip_status(settings.db_path, int(c["id"]), "approved")
         elif ans == "r":
-            update_clip_status(settings.db_path, int(c["id"]), "rejected")
+            raw_tags = input("Tags de falha (opcional, ex: gancho_fraco,legenda_ruim): ").strip()
+            tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+            note = input("Nota curta (opcional): ").strip()
+            reject_clips(settings.db_path, [int(c["id"])], tags=tags, note=note)
         elif ans == "q":
             break
     return 0
@@ -376,6 +405,8 @@ def cmd_produce(args: argparse.Namespace, settings: Settings) -> int:
         llm_captions=args.llm_captions,
         skip_subtitles=args.no_subtitles,
         watermark=args.watermark,
+        normalize_audio=not args.no_loudnorm,
+        verify_output=not args.no_verify,
     )
     return 0
 
@@ -421,6 +452,8 @@ def cmd_format_clip(args: argparse.Namespace, settings: Settings) -> int:
         llm_captions=args.llm_captions,
         skip_subtitles=args.no_subtitles,
         watermark=args.watermark,
+        normalize_audio=not args.no_loudnorm,
+        verify_output=not args.no_verify,
     )
     return 0
 
@@ -459,6 +492,7 @@ def cmd_subtitle_clip(args: argparse.Namespace, settings: Settings) -> int:
         game=args.game,
         force_subtitles=True,
         watermark=args.watermark,
+        normalize_audio=args.loudnorm,
     )
     console.print(f"[green]Clipe legendado finalizado:[/green] {final_mp4}")
     return 0
@@ -482,24 +516,72 @@ def cmd_detect_layout(args: argparse.Namespace, settings: Settings) -> int:
 
 def cmd_stats(settings: Settings) -> int:
     rows = get_token_stats(settings.db_path)
-    if not rows:
+    if rows:
+        table = Table(title="Consumo de Tokens por Agente")
+        table.add_column("Agente", style="cyan")
+        table.add_column("Modelo")
+        table.add_column("Chamadas", justify="right")
+        table.add_column("Tokens In", justify="right")
+        table.add_column("Tokens Out", justify="right")
+        for r in rows:
+            table.add_row(
+                str(r["agent"]),
+                str(r["model"]),
+                str(r["calls"]),
+                str(r["total_in"] or 0),
+                str(r["total_out"] or 0),
+            )
+        console.print(table)
+    else:
         console.print("[yellow]Nenhum consumo de tokens registrado ainda.[/yellow]")
-        return 0
-    table = Table(title="Consumo de Tokens por Agente")
-    table.add_column("Agente", style="cyan")
-    table.add_column("Modelo")
-    table.add_column("Chamadas", justify="right")
-    table.add_column("Tokens In", justify="right")
-    table.add_column("Tokens Out", justify="right")
-    for r in rows:
-        table.add_row(
-            str(r["agent"]),
-            str(r["model"]),
-            str(r["calls"]),
-            str(r["total_in"] or 0),
-            str(r["total_out"] or 0),
-        )
-    console.print(table)
+
+    run_rows = get_agent_run_stats(settings.db_path)
+    if run_rows:
+        r_table = Table(title="Performance de Execucao por Agente")
+        r_table.add_column("Agente", style="cyan")
+        r_table.add_column("Execucoes", justify="right")
+        r_table.add_column("Sucesso", justify="right")
+        r_table.add_column("Latencia Media (ms)", justify="right")
+        for r in run_rows:
+            r_table.add_row(
+                str(r["agent"]),
+                str(r["runs"]),
+                str(r["ok_runs"] or 0),
+                str(int(r["avg_latency_ms"] or 0)),
+            )
+        console.print(r_table)
+    return 0
+
+
+def cmd_log_metrics(args: argparse.Namespace, settings: Settings) -> int:
+    row_id = log_clip_metrics(
+        settings.db_path,
+        clip_id=args.clip_id,
+        platform=args.platform,
+        views=args.views,
+        likes=args.likes,
+        shares=args.shares,
+        completion_pct=args.completion,
+    )
+    console.print(f"[green]Metricas registradas (#{row_id}) para clipe #{args.clip_id} ({args.platform}).[/green]")
+    return 0
+
+
+def cmd_self_improve(args: argparse.Namespace, settings: Settings) -> int:
+    report = analyze_feedback_and_improve(settings.db_path, settings.base_dir, apply=args.apply)
+    console.print_json(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+def cmd_prompt_history(args: argparse.Namespace, settings: Settings) -> int:
+    items = get_prompt_history(settings.base_dir, args.agent)
+    console.print_json(json.dumps(items, ensure_ascii=False))
+    return 0
+
+
+def cmd_prompt_rollback(args: argparse.Namespace, settings: Settings) -> int:
+    cfg = rollback_prompt_version(settings.base_dir, args.agent, args.version)
+    console.print(f"[green]Prompt de '{args.agent}' restaurado para {cfg['version']}.[/green]")
     return 0
 
 
@@ -555,6 +637,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pula a etapa de legendas quando usado com --auto-approve",
     )
     p_proc.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
+    p_proc.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
+    p_proc.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
 
     p_split = sub.add_parser("split-matches", help="Executa apenas o Agente Opcional 1 (Separador de Partidas)")
     p_split.add_argument("vod_path")
@@ -588,6 +672,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--vod-id", default=None)
     p_rev.add_argument("--status", default=None)
     p_rev.add_argument("--list", dest="list_only", action="store_true")
+    p_rev.add_argument("--reject", dest="reject_ids", nargs="+", type=int, help="Rejeita clipes por ID")
+    p_rev.add_argument("--tags", default="", help="Tags de falha separadas por virgula (ex: gancho_fraco,legenda_ruim)")
+    p_rev.add_argument("--note", default="", help="Observacao opcional da rejeicao")
 
     p_app = sub.add_parser("approve", help="Aprova clipes por ID para irem ao Editor Vertical + Legenda")
     p_app.add_argument("clip_ids", nargs="*", help="IDs dos clipes")
@@ -608,6 +695,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prod.add_argument("--llm-captions", action="store_true")
     p_prod.add_argument("--no-subtitles", action="store_true", help="Pula a etapa de legendas e gera apenas *_vertical.mp4")
     p_prod.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
+    p_prod.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
+    p_prod.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
 
     p_fmt = sub.add_parser(
         "format-clip",
@@ -631,6 +720,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmt.add_argument("--hook", default="", help="Texto opcional de gancho no topo (ex: Deadlock/Valorant)")
     p_fmt.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
     p_fmt.add_argument("--title", default="", help="Titulo opcional para nomear o arquivo de saida")
+    p_fmt.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
+    p_fmt.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
 
     p_sub = sub.add_parser(
         "subtitle-clip",
@@ -642,6 +733,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--hook", default="", help="Texto opcional de gancho no topo nos primeiros segundos")
     p_sub.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
     p_sub.add_argument("--title", default="", help="Titulo opcional do clipe")
+    p_sub.add_argument("--loudnorm", action="store_true", help="Normaliza o audio para -14 LUFS")
 
     p_lay = sub.add_parser(
         "detect-layout",
@@ -650,7 +742,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_lay.add_argument("video_path", help="Caminho do video MP4/MKV")
     p_lay.add_argument("--sample-sec", type=float, default=None, help="Segundo opcional para extrair o frame")
 
-    sub.add_parser("stats", help="Mostra consumo de tokens por agente")
+    sub.add_parser("stats", help="Mostra consumo de tokens e performance por agente")
+
+    p_met = sub.add_parser("log-metrics", help="Registra metricas pos-publicacao de um clipe")
+    p_met.add_argument("--clip-id", type=int, required=True)
+    p_met.add_argument("--platform", default="tiktok")
+    p_met.add_argument("--views", type=int, default=0)
+    p_met.add_argument("--likes", type=int, default=0)
+    p_met.add_argument("--shares", type=int, default=0)
+    p_met.add_argument("--completion", type=float, default=0.0)
+
+    p_imp = sub.add_parser("self-improve", help="Analisa rejeicoes e metricas para evoluir prompts dos agentes")
+    p_imp.add_argument("--apply", action="store_true", help="Aplica novas versoes de prompts (vN+1)")
+
+    p_ph = sub.add_parser("prompt-history", help="Lista historico de versoes de prompt de um agente")
+    p_ph.add_argument("--agent", required=True)
+
+    p_pr = sub.add_parser("prompt-rollback", help="Restaura uma versao anterior do prompt de um agente")
+    p_pr.add_argument("--agent", required=True)
+    p_pr.add_argument("--version", required=True)
 
     p_sync = sub.add_parser("skill-sync", help="Sincroniza a skill global em ~/.agents/skills/vod-gaming-editor")
     p_sync.add_argument("--check", action="store_true")
@@ -687,6 +797,14 @@ def main() -> int:
         return cmd_detect_layout(args, settings)
     if args.command == "stats":
         return cmd_stats(settings)
+    if args.command == "log-metrics":
+        return cmd_log_metrics(args, settings)
+    if args.command == "self-improve":
+        return cmd_self_improve(args, settings)
+    if args.command == "prompt-history":
+        return cmd_prompt_history(args, settings)
+    if args.command == "prompt-rollback":
+        return cmd_prompt_rollback(args, settings)
     if args.command == "skill-sync":
         return cmd_skill_sync(args)
     return 1

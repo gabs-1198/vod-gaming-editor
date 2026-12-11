@@ -18,6 +18,7 @@ from core.media import (
     find_audio_hotspots,
     probe_video,
 )
+from core.prompt_registry import format_agent_guidance
 from core.whisper_engine import transcribe_window
 from db import insert_clip
 from llm_client import GeminiClient
@@ -244,6 +245,8 @@ def watch_vod_and_find_clips(
             f"[{b['start']:.1f}s-{b['end']:.1f}s | pico={b['peak_db']:.1f}dB] {b['text']}"
             for b in batch
         ]
+        guidance = format_agent_guidance(settings.base_dir, "vod_watcher")
+        guidance_block = f"\n\n{guidance}" if guidance else ""
         prompt = (
             "Voce e o Curador de Clipes Virais de Games (TikTok / Shorts / Reels).\n"
             f"Jogo: {game}. Duracao total do VOD: {_format_hms(duration_sec)} ({duration_sec:.0f}s).\n"
@@ -253,7 +256,8 @@ def watch_vod_and_find_clips(
             "- Use timestamps reais em segundos [start_sec, end_sec] dentro dos blocos.\n"
             "- Defina livremente a duracao ideal de cada clipe para reter o maximo de engajamento do inicio ao desfecho, sem cortes artificiais e sem enrolacao morta.\n"
             "- Nao corte antes do desfecho da jogada ou da piada.\n"
-            "- Titulo e gancho curtos e diretos em PT-BR.\n\n"
+            "- Titulo e gancho curtos e diretos em PT-BR."
+            f"{guidance_block}\n\n"
             "Blocos:\n" + "\n".join(compact_lines)
         )
         log_step(

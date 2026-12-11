@@ -15,4 +15,6 @@ Os dois agentes opcionais sao independentes e podem ser combinados livremente:
 - Cortar tempo morto: `run_editor.ps1 cut-dead-time <vod> --out <limpo.mp4>`
 - Apenas assistir e pontuar: `run_editor.ps1 watch <vod> --max-clips 10`
 - Produzir aprovados: `run_editor.ps1 produce --layout auto`
-- Formatar clipe ja existente (sem VOD Watcher): `run_editor.ps1 format-clip <clipe.mp4> --layout auto` (aceita `--no-subtitles`, `--cut-dead-time`, `--start`, `--end`, `--title`, `--llm-captions`)
+- Formatar clipe ja existente (sem VOD Watcher): `run_editor.ps1 format-clip <clipe.mp4> --layout auto` (aceita `--no-subtitles`, `--cut-dead-time`, `--start`, `--end`, `--title`, `--llm-captions`, `--no-loudnorm`, `--no-verify`)
+- Revisar/rejeitar com tags: `run_editor.ps1 review --reject <ids> --tags gancho_fraco,legenda_ruim`
+- Registrar metricas e evoluir prompts: `run_editor.ps1 log-metrics --clip-id <id> --views 1000 --completion 65` e `run_editor.ps1 self-improve --apply`

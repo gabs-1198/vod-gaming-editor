@@ -47,6 +47,19 @@ _GAMING_IMPACT_WORDS = {
 }
 
 
+_FILLER_WORDS = {
+    "um",
+    "uh",
+    "uhh",
+    "umm",
+    "er",
+    "ah",
+    "hm",
+    "hmm",
+    "uhum",
+}
+
+
 class CaptionHighlightPlan(BaseModel):
     highlight_words: list[str] = Field(default_factory=list)
 
@@ -65,7 +78,28 @@ def _ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
 
 
-def _build_chunks(words: list[dict], max_words: int = 3, max_chars: int = 20) -> list[dict]:
+def _srt_time(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(ms_total, 3600000)
+    minutes, rem = divmod(rem, 60000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def _vtt_time(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(ms_total, 3600000)
+    minutes, rem = divmod(rem, 60000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms:03d}"
+
+
+def _build_chunks(
+    words: list[dict],
+    max_words: int = 3,
+    max_chars: int = 20,
+    drop_fillers: bool = True,
+) -> list[dict]:
     chunks: list[dict] = []
     current: list[dict] = []
     current_chars = 0
@@ -74,6 +108,10 @@ def _build_chunks(words: list[dict], max_words: int = 3, max_chars: int = 20) ->
         token = str(w["word"]).strip()
         if not token:
             continue
+        if drop_fillers:
+            clean_tok = re.sub(r"[^a-zA-Z0-9áàâãéêíóôõúç]", "", token).lower()
+            if clean_tok in _FILLER_WORDS:
+                continue
         w_len = len(token)
         if current:
             gap = float(w["start"]) - float(current[-1]["end"])
@@ -125,6 +163,7 @@ def generate_ass_file(
     clip_duration_sec: float | None = None,
     watermark: str | None = None,
     force_subtitles: bool = False,
+    karaoke: bool = True,
 ) -> Path:
     """Gera arquivo .ass estilizado (1080x1920) conforme o preset do jogo."""
     output_ass_path.parent.mkdir(parents=True, exist_ok=True)
@@ -194,29 +233,103 @@ def generate_ass_file(
             max_chars=active_preset.subtitle_max_chars,
         )
         for chunk in chunks:
-            tokens_fmt: list[str] = []
-            for w in chunk["words"]:
-                tok = w["word"].replace("{", "").replace("}", "")
-                clean = re.sub(r"[^a-zA-Z0-9áàâãéêíóôõúç]", "", tok).lower()
-                if clean in highlights:
-                    hl_tok = tok.upper()
-                    if active_preset.subtitle_highlight_italic:
-                        tokens_fmt.append(
-                            f"{{\\i1}}{{\\c{active_preset.subtitle_highlight_color}}}{hl_tok}{{\\c&H00FFFFFF&}}{{\\i0}}"
-                        )
+            c_words = chunk["words"]
+            if karaoke and len(c_words) > 0:
+                for idx_w, active_w in enumerate(c_words):
+                    w_start = float(active_w["start"])
+                    next_start = (
+                        float(c_words[idx_w + 1]["start"])
+                        if idx_w + 1 < len(c_words)
+                        else float(chunk["end"])
+                    )
+                    w_end = max(w_start + 0.04, next_start, float(active_w["end"]))
+                    tokens_fmt: list[str] = []
+                    for j_w, w in enumerate(c_words):
+                        tok = w["word"].replace("{", "").replace("}", "")
+                        clean = re.sub(r"[^a-zA-Z0-9áàâãéêíóôõúç]", "", tok).lower()
+                        is_active = j_w == idx_w
+                        is_impact = clean in highlights
+                        if is_active or is_impact:
+                            disp = tok.upper() if (is_impact or active_preset.subtitle_all_caps) else tok
+                            scale_tag = r"{\fscx108\fscy108}" if is_active else ""
+                            italic_open = r"{\i1}" if active_preset.subtitle_highlight_italic else ""
+                            italic_close = r"{\i0}" if active_preset.subtitle_highlight_italic else ""
+                            scale_reset = r"{\fscx100\fscy100}" if is_active else ""
+                            tokens_fmt.append(
+                                f"{scale_tag}{italic_open}{{\\c{active_preset.subtitle_highlight_color}}}"
+                                f"{disp}"
+                                f"{{\\c&H00FFFFFF&}}{italic_close}{scale_reset}"
+                            )
+                        else:
+                            tokens_fmt.append(tok.upper() if active_preset.subtitle_all_caps else tok)
+                    line_text = " ".join(tokens_fmt)
+                    events.append(
+                        f"Dialogue: 0,{_ass_time(w_start)},{_ass_time(w_end)},Default,,0,0,0,,{line_text}"
+                    )
+            else:
+                tokens_fmt = []
+                for w in c_words:
+                    tok = w["word"].replace("{", "").replace("}", "")
+                    clean = re.sub(r"[^a-zA-Z0-9áàâãéêíóôõúç]", "", tok).lower()
+                    if clean in highlights:
+                        hl_tok = tok.upper()
+                        if active_preset.subtitle_highlight_italic:
+                            tokens_fmt.append(
+                                f"{{\\i1}}{{\\c{active_preset.subtitle_highlight_color}}}{hl_tok}{{\\c&H00FFFFFF&}}{{\\i0}}"
+                            )
+                        else:
+                            tokens_fmt.append(
+                                f"{{\\c{active_preset.subtitle_highlight_color}}}{hl_tok}{{\\c&H00FFFFFF&}}"
+                            )
                     else:
-                        tokens_fmt.append(
-                            f"{{\\c{active_preset.subtitle_highlight_color}}}{hl_tok}{{\\c&H00FFFFFF&}}"
-                        )
-                else:
-                    tokens_fmt.append(tok.upper() if active_preset.subtitle_all_caps else tok)
-            line_text = " ".join(tokens_fmt)
-            events.append(
-                f"Dialogue: 0,{_ass_time(chunk['start'])},{_ass_time(chunk['end'])},Default,,0,0,0,,{line_text}"
-            )
+                        tokens_fmt.append(tok.upper() if active_preset.subtitle_all_caps else tok)
+                line_text = " ".join(tokens_fmt)
+                events.append(
+                    f"Dialogue: 0,{_ass_time(chunk['start'])},{_ass_time(chunk['end'])},Default,,0,0,0,,{line_text}"
+                )
 
     output_ass_path.write_text(header + "\n" + "\n".join(events) + "\n", encoding="utf-8")
     return output_ass_path
+
+
+def generate_srt_file(
+    words: list[dict],
+    output_srt_path: Path,
+    *,
+    max_words: int = 4,
+    max_chars: int = 24,
+) -> Path:
+    """Exporta legenda sidecar .srt a partir dos tokens word-level."""
+    output_srt_path.parent.mkdir(parents=True, exist_ok=True)
+    chunks = _build_chunks(words, max_words=max_words, max_chars=max_chars)
+    blocks: list[str] = []
+    for idx, ch in enumerate(chunks, start=1):
+        text = " ".join(str(w["word"]).strip() for w in ch["words"] if str(w["word"]).strip())
+        if not text:
+            continue
+        blocks.append(f"{idx}\n{_srt_time(ch['start'])} --> {_srt_time(ch['end'])}\n{text}")
+    output_srt_path.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
+    return output_srt_path
+
+
+def generate_vtt_file(
+    words: list[dict],
+    output_vtt_path: Path,
+    *,
+    max_words: int = 4,
+    max_chars: int = 24,
+) -> Path:
+    """Exporta legenda sidecar .vtt (WebVTT) a partir dos tokens word-level."""
+    output_vtt_path.parent.mkdir(parents=True, exist_ok=True)
+    chunks = _build_chunks(words, max_words=max_words, max_chars=max_chars)
+    blocks: list[str] = ["WEBVTT"]
+    for ch in chunks:
+        text = " ".join(str(w["word"]).strip() for w in ch["words"] if str(w["word"]).strip())
+        if not text:
+            continue
+        blocks.append(f"{_vtt_time(ch['start'])} --> {_vtt_time(ch['end'])}\n{text}")
+    output_vtt_path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
+    return output_vtt_path
 
 
 def burn_ass_onto_vertical(
@@ -225,11 +338,17 @@ def burn_ass_onto_vertical(
     final_mp4: Path,
     *,
     use_nvenc: bool = True,
+    normalize_audio: bool = False,
 ) -> Path:
-    """Queima a legenda .ass no MP4 vertical copiando o audio (-c:a copy) para maxima velocidade."""
+    """Queima a legenda .ass no MP4 vertical copiando o audio (-c:a copy) ou normalizando (-14 LUFS)."""
     final_mp4.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_exe = get_ffmpeg_path()
     escaped_ass = _escape_ass_path_for_ffmpeg(ass_path)
+    audio_args = (
+        ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"]
+        if normalize_audio
+        else ["-c:a", "copy"]
+    )
 
     def _run(codec_args: list[str]) -> subprocess.CompletedProcess[str]:
         cmd = [
@@ -244,8 +363,7 @@ def burn_ass_onto_vertical(
             "-vf",
             f"ass='{escaped_ass}'",
             *codec_args,
-            "-c:a",
-            "copy",
+            *audio_args,
             "-movflags",
             "+faststart",
             str(final_mp4),
@@ -271,6 +389,7 @@ def sync_and_burn_subtitles(
     layout_mode: str = "gameplay_blurred_bg",
     force_subtitles: bool = False,
     watermark: str | None = None,
+    normalize_audio: bool = False,
 ) -> Path:
     """Transcreve o video ja editado na vertical, gera .ass sincronizado e renderiza *_final.mp4."""
     clip_id = int(clip["id"])
@@ -309,7 +428,13 @@ def sync_and_burn_subtitles(
                 watermark=active_watermark,
                 force_subtitles=False,
             )
-            burn_ass_onto_vertical(vertical_mp4, ass_path, final_mp4, use_nvenc=settings.use_nvenc)
+            burn_ass_onto_vertical(
+        vertical_mp4,
+        ass_path,
+        final_mp4,
+        use_nvenc=settings.use_nvenc,
+        normalize_audio=normalize_audio,
+    )
             update_clip_status(
                 settings.db_path,
                 clip_id,
@@ -383,7 +508,27 @@ def sync_and_burn_subtitles(
         watermark=active_watermark,
         force_subtitles=force_subtitles,
     )
-    burn_ass_onto_vertical(vertical_mp4, ass_path, final_mp4, use_nvenc=settings.use_nvenc)
+    srt_path = final_dir / f"{stem}.srt"
+    vtt_path = final_dir / f"{stem}.vtt"
+    generate_srt_file(
+        words,
+        srt_path,
+        max_words=preset.subtitle_max_words,
+        max_chars=preset.subtitle_max_chars,
+    )
+    generate_vtt_file(
+        words,
+        vtt_path,
+        max_words=preset.subtitle_max_words,
+        max_chars=preset.subtitle_max_chars,
+    )
+    burn_ass_onto_vertical(
+        vertical_mp4,
+        ass_path,
+        final_mp4,
+        use_nvenc=settings.use_nvenc,
+        normalize_audio=normalize_audio,
+    )
 
     elapsed = time.monotonic() - t0
     update_clip_status(

@@ -14,7 +14,13 @@ import numpy as np
 
 from agents.dead_time_cutter import cut_dead_time_video, detect_keep_segments, remap_timestamp
 from agents.layout_detector import NormalizedBox, VodLayoutPlan
-from agents.subtitle_sync import generate_ass_file, sync_and_burn_subtitles
+from agents.quality_verifier import verify_rendered_clip
+from agents.subtitle_sync import (
+    generate_ass_file,
+    generate_srt_file,
+    generate_vtt_file,
+    sync_and_burn_subtitles,
+)
 from agents.vertical_editor import _build_vertical_graph, edit_approved_clip
 from agents.vod_watcher import VodClipCandidate, VodHighlightsReport, watch_vod_and_find_clips
 from config import Settings, get_ffmpeg_path
@@ -27,6 +33,12 @@ from core.media import (
     find_audio_hotspots,
     probe_video,
 )
+from core.prompt_registry import (
+    analyze_feedback_and_improve,
+    format_agent_guidance,
+    get_prompt_history,
+    rollback_prompt_version,
+)
 from core.skill_manager import sync_skill
 from db import (
     approve_clips,
@@ -34,8 +46,11 @@ from db import (
     get_token_stats,
     init_db,
     insert_clip,
+    list_clip_metrics,
     list_clips,
+    log_clip_metrics,
     log_token_usage,
+    reject_clips,
     upsert_vod,
 )
 
@@ -650,6 +665,88 @@ class TestVodGamingEditorPipeline(unittest.TestCase):
             )
         self.assertTrue(dlk_final.exists())
         self.assertEqual((probe_video(dlk_final).width, probe_video(dlk_final).height), (1080, 1920))
+
+    def test_sidecar_srt_vtt_filler_drop_and_quality_verifier(self) -> None:
+        words = [
+            {"word": "um", "start": 0.1, "end": 0.25},
+            {"word": "clutch", "start": 0.3, "end": 0.7},
+            {"word": "insano", "start": 0.72, "end": 1.2},
+        ]
+        srt_path = self.root / "out.srt"
+        vtt_path = self.root / "out.vtt"
+        generate_srt_file(words, srt_path)
+        generate_vtt_file(words, vtt_path)
+
+        srt_txt = srt_path.read_text(encoding="utf-8")
+        vtt_txt = vtt_path.read_text(encoding="utf-8")
+        self.assertIn("clutch insano", srt_txt)
+        self.assertNotIn("um ", srt_txt)
+        self.assertTrue(vtt_txt.startswith("WEBVTT"))
+        self.assertIn("00:00:00.300 --> 00:00:01.200", vtt_txt)
+
+        # Verifica pos-render em um video vertical sintetico
+        clip_id = insert_clip(
+            self.settings.db_path,
+            vod_id="vod_verify",
+            start_sec=0.0,
+            end_sec=2.5,
+            suggested_title="Verify Test",
+            status="approved",
+        )
+        clip = get_clip(self.settings.db_path, clip_id)
+        assert clip is not None
+        layout = VodLayoutPlan(layout_mode="gameplay_blurred_bg", summary="Verify")
+        vert = edit_approved_clip(clip, self.vod_path, layout, self.settings, game="generic")
+        vr = verify_rendered_clip(vert, self.settings)
+        self.assertTrue(vr.passed)
+        self.assertEqual((vr.width, vr.height), (1080, 1920))
+        self.assertTrue(vr.has_audio)
+        self.assertIsNotNone(vr.contact_sheet_path)
+        assert vr.contact_sheet_path is not None
+        self.assertTrue(vr.contact_sheet_path.exists())
+
+    def test_review_tags_metrics_and_prompt_self_improvement(self) -> None:
+        cid = insert_clip(
+            self.settings.db_path,
+            vod_id="vod_imp",
+            start_sec=1.0,
+            end_sec=15.0,
+            suggested_title="Fraco",
+            status="pending_review",
+        )
+        rejected = reject_clips(
+            self.settings.db_path,
+            [cid],
+            tags=["gancho_fraco", "legenda_ruim"],
+            note="Demorou para acontecer",
+        )
+        self.assertEqual(rejected, 1)
+        row = get_clip(self.settings.db_path, cid)
+        assert row is not None
+        self.assertEqual(row["status"], "rejected")
+        self.assertIn("gancho_fraco", row["review_tags"])
+
+        log_clip_metrics(
+            self.settings.db_path,
+            clip_id=cid,
+            platform="tiktok",
+            views=500,
+            likes=20,
+            shares=2,
+            completion_pct=22.0,
+        )
+        self.assertEqual(len(list_clip_metrics(self.settings.db_path, clip_id=cid)), 1)
+
+        report = analyze_feedback_and_improve(self.settings.db_path, self.root, apply=True)
+        self.assertEqual(report["applied_versions"].get("vod_watcher"), "v2")
+        self.assertEqual(report["applied_versions"].get("subtitle_sync"), "v2")
+
+        guidance = format_agent_guidance(self.root, "vod_watcher")
+        self.assertIn("[REGRA]", guidance)
+        hist = get_prompt_history(self.root, "vod_watcher")
+        self.assertTrue(any(h.get("version") == "v2" for h in hist))
+        restored = rollback_prompt_version(self.root, "vod_watcher", "v2")
+        self.assertEqual(restored["version"], "v2")
 
 
 if __name__ == "__main__":

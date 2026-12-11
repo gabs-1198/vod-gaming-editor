@@ -23,7 +23,7 @@ Pipeline multi-agente rapido e ultra-economico em tokens para VODs de games (`1h
    - `--cut-dead-time` (Agente Opcional 2: remove silencio e tempo morto com 0 tokens **apos** a descoberta de clipes, focado apenas nos clipes descobertos/aprovados)
    - Voce pode usar os dois, apenas o 1, apenas o 2, ou nenhum (ideal para clipes diretos de TikTok).
 3. **Ordem obrigatoria de producao**:
-   - (`--split-matches` opcional) -> `VOD Watcher` -> salva candidatos (`pending_review`) -> (`--cut-dead-time` opcional nos clipes) -> **Aprovacao** (`approve` / `--auto-approve`) -> `Vertical Editor` (`*_vertical.mp4`, sem legenda) -> `Subtitle Sync` (`*_final.mp4`, legenda sincronizada com o audio ja editado).
+   - (`--split-matches` opcional) -> `VOD Watcher` -> salva candidatos (`pending_review`) -> (`--cut-dead-time` opcional nos clipes) -> **Aprovacao** (`approve` / `--auto-approve`) -> `Vertical Editor` (`*_vertical.mp4`, `-14 LUFS`, sem legenda) -> `Subtitle Sync` (`*_final.mp4` + sidecar `.srt`/`.vtt` + karaoke word-level) -> `Quality Verifier` (`*_verify.jpg`).
 4. **Presets automaticos por `--game`**:
    - `lol` (Ilha das Lendas): facecam topo 40% + divisoria roxa + gameplay 60%; legenda 1-3 palavras centro-baixo.
    - `valorant` (TcK10): facecam topo 42,7% + gameplay 57,3%; legenda na divisoria com destaque verde-neon italico.
@@ -56,8 +56,13 @@ run_editor.ps1 produce
 run_editor.ps1 format-clip "D:\clipes\jogada_pronta.mp4"
 run_editor.ps1 format-clip "D:\clipes\jogada_pronta.mp4" --layout gameplay_blurred_bg --no-subtitles --cut-dead-time
 
-# 7. Ver consumo de tokens por agente
+# 7. Ver consumo de tokens e performance por agente
 run_editor.ps1 stats
+
+# 8. Rejeitar com tags, registrar metricas pos-publicacao e evoluir prompts
+run_editor.ps1 review --reject 4 --tags gancho_fraco,legenda_ruim
+run_editor.ps1 log-metrics --clip-id 1 --platform tiktok --views 15000 --likes 900 --completion 68.5
+run_editor.ps1 self-improve --apply
 ```
 
 Consulte [pipeline-modes.md](./references/pipeline-modes.md) para detalhes das combinacoes opcionais e [token-optimization.md](./references/token-optimization.md) para entender o orcamento de tokens.

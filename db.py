@@ -109,8 +109,24 @@ def init_db(db_path: Path) -> None:
                 error_message TEXT,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS clip_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                clip_id INTEGER NOT NULL,
+                platform TEXT NOT NULL DEFAULT 'tiktok',
+                views INTEGER NOT NULL DEFAULT 0,
+                likes INTEGER NOT NULL DEFAULT 0,
+                shares INTEGER NOT NULL DEFAULT 0,
+                completion_pct REAL NOT NULL DEFAULT 0.0,
+                created_at TEXT NOT NULL
+            );
             """
         )
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(clips)").fetchall()}
+        if "review_tags" not in cols:
+            conn.execute("ALTER TABLE clips ADD COLUMN review_tags TEXT")
+        if "review_note" not in cols:
+            conn.execute("ALTER TABLE clips ADD COLUMN review_note TEXT")
 
 
 def upsert_vod(
@@ -345,6 +361,69 @@ def approve_clips(db_path: Path, clip_ids: list[int]) -> int:
         return int(cur.rowcount)
 
 
+def reject_clips(
+    db_path: Path,
+    clip_ids: list[int],
+    *,
+    tags: list[str] | None = None,
+    note: str = "",
+) -> int:
+    if not clip_ids:
+        return 0
+    init_db(db_path)
+    placeholders = ",".join("?" for _ in clip_ids)
+    tags_json = json.dumps([t.strip() for t in (tags or []) if t.strip()], ensure_ascii=False)
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            f"UPDATE clips SET status = 'rejected', review_tags = ?, review_note = ?, updated_at = ? WHERE id IN ({placeholders})",
+            (tags_json, note.strip(), _now_iso(), *clip_ids),
+        )
+        return int(cur.rowcount)
+
+
+def log_clip_metrics(
+    db_path: Path,
+    *,
+    clip_id: int,
+    platform: str = "tiktok",
+    views: int = 0,
+    likes: int = 0,
+    shares: int = 0,
+    completion_pct: float = 0.0,
+) -> int:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO clip_metrics (clip_id, platform, views, likes, shares, completion_pct, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(clip_id),
+                platform.strip() or "tiktok",
+                int(views),
+                int(likes),
+                int(shares),
+                float(completion_pct),
+                _now_iso(),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def list_clip_metrics(db_path: Path, clip_id: int | None = None) -> list[dict[str, Any]]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        if clip_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM clip_metrics WHERE clip_id = ? ORDER BY id DESC",
+                (int(clip_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM clip_metrics ORDER BY id DESC").fetchall()
+        return [dict(r) for r in rows]
+
+
 def log_token_usage(
     db_path: Path,
     *,
@@ -418,6 +497,24 @@ def get_token_stats(db_path: Path) -> list[dict[str, Any]]:
             FROM token_usage
             GROUP BY agent, model
             ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_agent_run_stats(db_path: Path) -> list[dict[str, Any]]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                agent,
+                COUNT(*) AS runs,
+                SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_runs,
+                ROUND(AVG(latency_ms), 0) AS avg_latency_ms
+            FROM agent_runs
+            GROUP BY agent
+            ORDER BY runs DESC
             """
         ).fetchall()
         return [dict(r) for r in rows]
