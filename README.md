@@ -20,9 +20,11 @@ Pipeline multi-agente otimizado para **máxima velocidade** e **economia extrema
 
 ## Presets Automáticos por Jogo (`--game`)
 
-- **`lol` (estilo Ilha das Lendas):** Facecam no **topo (40%)** + divisória roxa (`#7B3FE4`, 4px) + gameplay na **base (60%)** centralizada na fight (ou crop full-screen 9:16 sem cam); legenda de 1–3 palavras no centro-baixo com destaque amarelo; cortes até `55s`.
-- **`valorant` (estilo TcK10):** Facecam no **topo (42,7%)** + gameplay na **base (57,3%)** com mira centralizada; legenda na **divisória** (1–4 palavras, destaque verde-neon em itálico); cortes até `45s`.
-- **`deadlock` (estilo Pinnkpawz):** Fundo borrado + gameplay **1:1 centralizada (~56%)**; sem legenda falada por padrão (0s/0 tokens de Whisper), com suporte a `--hook` no topo borrado e `--watermark` (ou `CHANNEL_HANDLE` no `.env`) na base borrada; cortes rápidos até `22s`.
+A duração de cada clipe não é limitada por jogo: o `VOD Watcher` decide livremente quanto tempo o clipe deve durar para reter o máximo de engajamento do setup ao desfecho (respeitando apenas o teto global `MAX_CLIP_SEC` ou `--max-clip-sec`).
+
+- **`lol` (estilo Ilha das Lendas):** Facecam no **topo (40%)** + divisória roxa (`#7B3FE4`, 4px) + gameplay na **base (60%)** centralizada na fight (ou crop full-screen 9:16 sem cam); legenda de 1–3 palavras no centro-baixo com destaque amarelo.
+- **`valorant` (estilo TcK10):** Facecam no **topo (42,7%)** + gameplay na **base (57,3%)** com mira centralizada; legenda na **divisória** (1–4 palavras, destaque verde-neon em itálico).
+- **`deadlock` (estilo Pinnkpawz):** Fundo borrado + gameplay **1:1 centralizada (~56%)**; sem legenda falada por padrão (0s/0 tokens de Whisper), com suporte a `--hook` no topo borrado e `--watermark` (ou `CHANNEL_HANDLE` no `.env`) na base borrada.
 
 ## Modos de Uso Rápido
 

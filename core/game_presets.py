@@ -42,7 +42,6 @@ class GameEditPreset:
     hook_color: str = "&H0000E6FF&"
     hook_margin_v: int = 140
     watermark_margin_v: int = 90
-    default_max_clip_sec: int | None = None
 
 
 _LOL_PRESET = GameEditPreset(
@@ -81,7 +80,6 @@ _LOL_PRESET = GameEditPreset(
     hook_color="&H0000E6FF&",
     hook_margin_v=140,
     watermark_margin_v=90,
-    default_max_clip_sec=55,
 )
 
 _VALORANT_PRESET = GameEditPreset(
@@ -120,7 +118,6 @@ _VALORANT_PRESET = GameEditPreset(
     hook_color="&H0000E6FF&",
     hook_margin_v=140,
     watermark_margin_v=90,
-    default_max_clip_sec=45,
 )
 
 _DEADLOCK_PRESET = GameEditPreset(
@@ -159,7 +156,6 @@ _DEADLOCK_PRESET = GameEditPreset(
     hook_color="&H00E8D4FF&",
     hook_margin_v=175,
     watermark_margin_v=160,
-    default_max_clip_sec=22,
 )
 
 _GENERIC_PRESET = GameEditPreset(
@@ -198,7 +194,6 @@ _GENERIC_PRESET = GameEditPreset(
     hook_color="&H0000E6FF&",
     hook_margin_v=140,
     watermark_margin_v=90,
-    default_max_clip_sec=None,
 )
 
 _PRESETS: dict[str, GameEditPreset] = {

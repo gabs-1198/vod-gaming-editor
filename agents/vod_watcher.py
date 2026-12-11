@@ -247,10 +247,11 @@ def watch_vod_and_find_clips(
         prompt = (
             "Voce e o Curador de Clipes Virais de Games (TikTok / Shorts / Reels).\n"
             f"Jogo: {game}. Duracao total do VOD: {_format_hms(duration_sec)} ({duration_sec:.0f}s).\n"
-            f"Encontre ate {max_clips} melhores clipes (15s ate {int(clip_max_sec)}s cada) entre os blocos abaixo.\n"
+            f"Encontre ate {max_clips} melhores clipes (a partir de 10s, podendo ir ate {int(clip_max_sec)}s se necessario) entre os blocos abaixo.\n"
             "Priorize: jogada_boa (clutch, outplay, ace), engracado (risadas, fail), viral (reacao forte), rage.\n"
             "Regras:\n"
             "- Use timestamps reais em segundos [start_sec, end_sec] dentro dos blocos.\n"
+            "- Defina livremente a duracao ideal de cada clipe para reter o maximo de engajamento do inicio ao desfecho, sem cortes artificiais e sem enrolacao morta.\n"
             "- Nao corte antes do desfecho da jogada ou da piada.\n"
             "- Titulo e gancho curtos e diretos em PT-BR.\n\n"
             "Blocos:\n" + "\n".join(compact_lines)

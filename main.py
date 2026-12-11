@@ -214,18 +214,13 @@ def cmd_process(args: argparse.Namespace, settings: Settings) -> int:
             export_matches=args.export_matches,
         )
 
-    effective_max_clip_sec = (
-        args.max_clip_sec
-        if args.max_clip_sec is not None
-        else get_game_preset(args.game).default_max_clip_sec
-    )
     candidates = watch_vod_and_find_clips(
         vod_path,
         vod_id,
         game=args.game,
         max_clips=args.max_clips,
         min_score=args.min_score,
-        max_clip_sec=effective_max_clip_sec,
+        max_clip_sec=args.max_clip_sec,
         scan_mode=args.scan_mode,
         matches=matches,
         keep_segments=None,
@@ -311,18 +306,13 @@ def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
     vod_id = _register_vod(vod_path, args.game, settings)
     llm = GeminiClient(settings)
     matches = list_matches(settings.db_path, vod_id) or None
-    effective_max_clip_sec = (
-        args.max_clip_sec
-        if args.max_clip_sec is not None
-        else get_game_preset(args.game).default_max_clip_sec
-    )
     candidates = watch_vod_and_find_clips(
         vod_path,
         vod_id,
         game=args.game,
         max_clips=args.max_clips,
         min_score=args.min_score,
-        max_clip_sec=effective_max_clip_sec,
+        max_clip_sec=args.max_clip_sec,
         scan_mode=args.scan_mode,
         matches=matches,
         keep_segments=None,

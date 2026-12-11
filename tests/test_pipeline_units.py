@@ -426,7 +426,7 @@ class TestVodGamingEditorPipeline(unittest.TestCase):
 
         self.assertEqual(observed_window_durs, [180.0])
         self.assertEqual(len(observed_prompts), 1)
-        self.assertIn("15s ate 180s", observed_prompts[0])
+        self.assertIn("podendo ir ate 180s", observed_prompts[0])
         self.assertIn("[25s] Fala de teste", observed_prompts[0])
         self.assertEqual(len(accepted), 2)
         self.assertEqual([c["suggested_title"] for c in accepted], ["Clutch de 150s", "Jogada de 180s"])
@@ -542,23 +542,23 @@ class TestVodGamingEditorPipeline(unittest.TestCase):
         self.assertEqual(lol.facecam_height_px, 768)
         self.assertEqual(lol.divider_color, "#7B3FE4")
         self.assertFalse(lol.show_hook_banner)
-        self.assertEqual(lol.default_max_clip_sec, 55)
+        self.assertFalse(hasattr(lol, "default_max_clip_sec"))
 
         self.assertEqual(val.style_name, "tck10")
         self.assertEqual(val.facecam_position, "top")
         self.assertEqual(val.facecam_height_px, 820)
         self.assertEqual(val.subtitle_margin_v, 760)
         self.assertTrue(val.subtitle_highlight_italic)
-        self.assertEqual(val.default_max_clip_sec, 45)
+        self.assertFalse(hasattr(val, "default_max_clip_sec"))
 
         self.assertEqual(dlk.style_name, "pinnkpawz")
         self.assertEqual(dlk.preferred_layout, "gameplay_blurred_bg")
         self.assertEqual((dlk.blur_fg_aspect_num, dlk.blur_fg_aspect_den), (1, 1))
         self.assertFalse(dlk.burn_spoken_subtitles)
-        self.assertEqual(dlk.default_max_clip_sec, 22)
+        self.assertFalse(hasattr(dlk, "default_max_clip_sec"))
 
         self.assertEqual(gen.style_name, "default")
-        self.assertIsNone(gen.default_max_clip_sec)
+        self.assertFalse(hasattr(gen, "default_max_clip_sec"))
 
         cam_layout = VodLayoutPlan(
             layout_mode="gameplay_facecam_split",
