@@ -13,9 +13,11 @@ import main as cli_main
 import numpy as np
 
 from agents.dead_time_cutter import cut_dead_time_video, detect_keep_segments, remap_timestamp
-from agents.layout_detector import NormalizedBox, VodLayoutPlan
+from agents.layout_detector import NormalizedBox, VodLayoutPlan, detect_vod_layout
+from agents.match_splitter import DetectedMatch, MatchSplitReport, split_matches
 from agents.quality_verifier import verify_rendered_clip
 from agents.subtitle_sync import (
+    CaptionHighlightPlan,
     generate_ass_file,
     generate_srt_file,
     generate_vtt_file,
@@ -38,6 +40,7 @@ from core.prompt_registry import (
     format_agent_guidance,
     get_prompt_history,
     rollback_prompt_version,
+    save_prompt_version,
 )
 from core.skill_manager import sync_skill
 from db import (
@@ -747,6 +750,225 @@ class TestVodGamingEditorPipeline(unittest.TestCase):
         self.assertTrue(any(h.get("version") == "v2" for h in hist))
         restored = rollback_prompt_version(self.root, "vod_watcher", "v2")
         self.assertEqual(restored["version"], "v2")
+
+    def test_hook_wrap_and_suppress_spoken_subtitles_with_watermark(self) -> None:
+        ass_path = self.root / "hook_wrap.ass"
+        generate_ass_file(
+            [{"word": "teste", "start": 0.1, "end": 0.5}],
+            ass_path,
+            hook_title="ESSE TITULO DE GANCHO E MUITO LONGO PARA UMA LINHA",
+            preset=get_game_preset("valorant"),
+            clip_duration_sec=8.0,
+            watermark="@meu_canal",
+            force_subtitles=False,
+        )
+        content = ass_path.read_text(encoding="utf-8")
+        self.assertIn(r"\N", content)
+        self.assertIn("@meu_canal", content)
+
+        # suppress_spoken_subtitles=True deve queimar watermark sem transcrever fala
+        upsert_vod(
+            self.settings.db_path,
+            vod_id="vod_wm",
+            source_path=str(self.vod_path),
+            title="WM VOD",
+            game="lol",
+            duration_sec=12.0,
+            width=1920,
+            height=1080,
+            fps=30.0,
+        )
+        cid = insert_clip(
+            self.settings.db_path,
+            vod_id="vod_wm",
+            start_sec=0.0,
+            end_sec=6.0,
+            suggested_title="WM Test",
+            status="approved",
+        )
+        clip = get_clip(self.settings.db_path, cid)
+        assert clip is not None
+        vert = edit_approved_clip(clip, self.vod_path, VodLayoutPlan(layout_mode="gameplay_center_crop"), self.settings, game="lol")
+        clip["vertical_path"] = str(vert)
+        final_mp4 = sync_and_burn_subtitles(
+            clip,
+            self.settings,
+            game="lol",
+            suppress_spoken_subtitles=True,
+            watermark="@canal_teste",
+        )
+        self.assertTrue(final_mp4.exists())
+        ass_out = final_mp4.with_name(final_mp4.stem.removesuffix("_final") + ".ass")
+        self.assertTrue(ass_out.exists())
+        ass_txt = ass_out.read_text(encoding="utf-8")
+        self.assertIn("@canal_teste", ass_txt)
+        self.assertNotIn(r"\k", ass_txt)
+
+    def test_custom_json_game_preset_with_aliases(self) -> None:
+        presets_dir = self.root / "presets"
+        presets_dir.mkdir(parents=True, exist_ok=True)
+        (presets_dir / "cs2.json").write_text(
+            '{"game":"cs2","style_name":"cs2_custom","aliases":["counter-strike"],"divider_color":"#FF5500","burn_spoken_subtitles":true}',
+            encoding="utf-8",
+        )
+        p1 = get_game_preset("cs2", presets_dir=presets_dir)
+        p2 = get_game_preset("counter-strike", presets_dir=presets_dir)
+        self.assertEqual(p1.style_name, "cs2_custom")
+        self.assertEqual(p2.divider_color, "#FF5500")
+
+    def test_prompt_guidance_injected_into_all_llm_agents(self) -> None:
+        for agent in ("layout_detector", "match_splitter", "subtitle_sync", "vod_watcher"):
+            save_prompt_version(
+                self.settings.base_dir,
+                agent,
+                learned_rules=[f"regra_{agent}"],
+                anti_patterns=[f"evitar_{agent}"],
+                reason="teste",
+            )
+
+        captured: dict[str, str] = {}
+
+        class FakeLlm:
+            def generate_multimodal_structured(self, *, agent_name: str, parts: list, **kwargs):
+                text_parts = [getattr(p, "text", "") or "" for p in parts]
+                captured[agent_name] = "\n".join(text_parts)
+                if agent_name == "layout_detector":
+                    return VodLayoutPlan(layout_mode="gameplay_blurred_bg")
+                return MatchSplitReport(
+                    detected_game="lol",
+                    matches=[DetectedMatch(match_index=1, game="lol", start_sec=0.0, end_sec=12.0, label="P1", confidence=0.9)],
+                )
+
+            def generate_structured(self, *, agent_name: str, prompt: str, **kwargs):
+                captured[agent_name] = prompt
+                if agent_name == "subtitle_sync":
+                    return CaptionHighlightPlan(highlight_words=["ace"])
+                return VodHighlightsReport(clips=[])
+
+        llm = FakeLlm()
+        detect_vod_layout(self.vod_path, "vod_g1", settings=self.settings, llm=llm)  # type: ignore[arg-type]
+        self.assertIn("regra_layout_detector", captured["layout_detector"])
+
+        with patch("agents.match_splitter.compute_visual_activity_profile", return_value=(np.array([0.0]), np.array([0.5]))):
+            split_matches(self.vod_path, "vod_g2", game="lol", settings=self.settings, llm=llm)  # type: ignore[arg-type]
+        self.assertIn("regra_match_splitter", captured["match_splitter"])
+
+        upsert_vod(
+            self.settings.db_path,
+            vod_id="vod_g3",
+            source_path=str(self.vod_path),
+            title="Sub Guidance",
+            game="lol",
+            duration_sec=12.0,
+            width=1920,
+            height=1080,
+            fps=30.0,
+        )
+        cid = insert_clip(
+            self.settings.db_path,
+            vod_id="vod_g3",
+            start_sec=0.0,
+            end_sec=6.0,
+            suggested_title="Sub Guidance",
+            status="approved",
+        )
+        clip = get_clip(self.settings.db_path, cid)
+        assert clip is not None
+        vert = edit_approved_clip(clip, self.vod_path, VodLayoutPlan(layout_mode="gameplay_center_crop"), self.settings, game="lol")
+        clip["vertical_path"] = str(vert)
+        sync_and_burn_subtitles(
+            clip,
+            self.settings,
+            llm=llm,  # type: ignore[arg-type]
+            use_llm_highlights=True,
+            words_override=[{"word": "ace", "start": 0.1, "end": 0.4}],
+            game="lol",
+        )
+        self.assertIn("regra_subtitle_sync", captured["subtitle_sync"])
+
+        with patch.object(vod_watcher, "find_audio_hotspots", return_value=[(0.0, 12.0, -10.0)]):
+            with patch.object(vod_watcher, "transcribe_window", return_value=[{"start": 0.0, "end": 5.0, "text": "ace"}]):
+                watch_vod_and_find_clips(
+                    self.vod_path,
+                    "vod_g4",
+                    game="lol",
+                    scan_mode="hybrid",
+                    settings=self.settings,
+                    llm=llm,  # type: ignore[arg-type]
+                )
+        self.assertIn("regra_vod_watcher", captured["vod_watcher"])
+
+    def test_cli_json_outputs_open_game_workers_and_subtitle_no_loudnorm(self) -> None:
+        import json as _json
+
+        parser = cli_main.build_parser()
+        # 1. --game aberto aceita preset customizado
+        parsed = parser.parse_args(["format-clip", str(self.vod_path), "--game", "cs2", "--json"])
+        self.assertEqual(parsed.game, "cs2")
+        self.assertTrue(parsed.json_output)
+
+        # 2. --no-loudnorm em subtitle-clip passa normalize_audio=False
+        sub_args = parser.parse_args(["subtitle-clip", str(self.vod_path), "--game", "cs2", "--no-loudnorm"])
+        with patch.object(cli_main, "sync_and_burn_subtitles", return_value=self.vod_path) as mock_sync:
+            rc = cli_main.cmd_subtitle_clip(sub_args, self.settings)
+        self.assertEqual(rc, 0)
+        self.assertFalse(mock_sync.call_args.kwargs["normalize_audio"])
+
+        # 3. --workers > 1 em _produce_approved_clips produz todos os clipes aprovados
+        upsert_vod(
+            self.settings.db_path,
+            vod_id="vod_par",
+            source_path=str(self.vod_path),
+            title="Par VOD",
+            game="deadlock",
+            duration_sec=12.0,
+            width=1920,
+            height=1080,
+            fps=30.0,
+        )
+        c1 = insert_clip(self.settings.db_path, vod_id="vod_par", start_sec=0.0, end_sec=4.0, suggested_title="C1", status="approved")
+        c2 = insert_clip(self.settings.db_path, vod_id="vod_par", start_sec=4.0, end_sec=8.0, suggested_title="C2", status="approved")
+        self.assertNotEqual(c1, c2)
+
+        produced = cli_main._produce_approved_clips(
+            self.settings,
+            vod_id="vod_par",
+            layout_override="gameplay_center_crop",
+            skip_subtitles=True,
+            verify_output=False,
+            workers=2,
+            quiet=True,
+        )
+        self.assertEqual(len(produced), 2)
+        self.assertTrue(all(p.exists() for p in produced))
+
+        # 4. --json em watch, review, produce, format-clip e stats
+        json_outputs: list[str] = []
+
+        def _capture_json(payload: str) -> None:
+            json_outputs.append(payload)
+
+        with patch.object(cli_main.console, "print_json", side_effect=_capture_json):
+            with patch.object(cli_main, "GeminiClient", return_value=object()):
+                with patch.object(
+                    cli_main,
+                    "watch_vod_and_find_clips",
+                    return_value=[{"id": 99, "title": "clip"}],
+                ):
+                    cli_main.cmd_watch(parser.parse_args(["watch", str(self.vod_path), "--json"]), self.settings)
+            cli_main.cmd_review(parser.parse_args(["review", "--list", "--json"]), self.settings)
+            cli_main.cmd_stats(parser.parse_args(["stats", "--json"]), self.settings)
+            with patch.object(cli_main, "_produce_approved_clips", return_value=[Path("out.mp4")]):
+                cli_main.cmd_produce(parser.parse_args(["produce", "--json"]), self.settings)
+                cli_main.cmd_format_clip(parser.parse_args(["format-clip", str(self.vod_path), "--json"]), self.settings)
+
+        self.assertEqual(len(json_outputs), 5)
+        parsed_payloads = [_json.loads(item) for item in json_outputs]
+        self.assertIsInstance(parsed_payloads[0], list)  # watch
+        self.assertIsInstance(parsed_payloads[1], list)  # review
+        self.assertIn("tokens", parsed_payloads[2])      # stats
+        self.assertIn("produced", parsed_payloads[3])    # produce
+        self.assertIn("clip_id", parsed_payloads[4])     # format-clip
 
 
 if __name__ == "__main__":

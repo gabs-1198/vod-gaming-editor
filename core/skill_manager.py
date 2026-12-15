@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,7 @@ def sync_skill(
     """Sincroniza skill/ e skill_manifest.json para o diretorio global de skills."""
     manifest = load_skill_manifest(base_dir)
     source_skill_dir = base_dir / "skill"
-    target_dir = target_dir_override or Path(manifest["global_skill_dir"])
+    target_dir = target_dir_override or Path(os.path.expandvars(str(manifest["global_skill_dir"])))
 
     if not source_skill_dir.exists():
         raise FileNotFoundError(f"Pasta fonte da skill nao encontrada: {source_skill_dir}")

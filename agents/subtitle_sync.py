@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import textwrap
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from config import Settings, get_ffmpeg_path, log_step
 from core.game_presets import GameEditPreset, get_game_preset
 from core.media import probe_video
+from core.prompt_registry import format_agent_guidance
 from core.whisper_engine import transcribe_window
 from db import update_clip_status
 from llm_client import GeminiClient
@@ -149,6 +151,12 @@ def _local_highlight_words(words: list[dict], max_highlights: int = 10) -> set[s
     return {w for _, w in scored[:max_highlights]}
 
 
+def _wrap_hook_text(text: str, max_chars_per_line: int = 24) -> str:
+    """Quebra textos longos de Hook em linhas para caber com folga em 1080px."""
+    lines = textwrap.wrap(text.strip(), width=max(12, max_chars_per_line), break_long_words=False)
+    return r"\N".join(lines) if lines else text.strip()
+
+
 def generate_ass_file(
     words: list[dict],
     output_ass_path: Path,
@@ -214,12 +222,13 @@ def generate_ass_file(
         if active_preset.hook_uppercase:
             clean_hook = clean_hook.upper()
         if clean_hook:
+            wrapped_hook = _wrap_hook_text(clean_hook, max_chars_per_line=22 if active_preset.hook_font_size >= 60 else 28)
             hook_end = (
                 active_preset.hook_duration_sec
                 if active_preset.hook_duration_sec is not None
                 else (clip_duration_sec or 30.0)
             )
-            events.append(f"Dialogue: 1,{_ass_time(0.0)},{_ass_time(hook_end)},Hook,,0,0,0,,{clean_hook}")
+            events.append(f"Dialogue: 1,{_ass_time(0.0)},{_ass_time(hook_end)},Hook,,0,0,0,,{wrapped_hook}")
 
     if watermark and watermark.strip():
         clean_wm = watermark.replace("{", "").replace("}", "").strip()
@@ -388,6 +397,7 @@ def sync_and_burn_subtitles(
     game: str = "generic",
     layout_mode: str = "gameplay_blurred_bg",
     force_subtitles: bool = False,
+    suppress_spoken_subtitles: bool = False,
     watermark: str | None = None,
     normalize_audio: bool = False,
 ) -> Path:
@@ -410,8 +420,9 @@ def sync_and_burn_subtitles(
     final_mp4 = final_dir / f"{stem}_final.mp4"
 
     t0 = time.monotonic()
-    if not preset.burn_spoken_subtitles and not force_subtitles:
-        has_overlay = bool((preset.show_hook_banner and clip.get("hook")) or active_watermark)
+    should_burn_spoken = (preset.burn_spoken_subtitles or force_subtitles) and not suppress_spoken_subtitles
+    has_overlay = bool((preset.show_hook_banner and clip.get("hook")) or (active_watermark and active_watermark.strip()))
+    if not should_burn_spoken:
         if has_overlay:
             log_step(
                 "3/4 Subtitle Sync",
@@ -429,12 +440,12 @@ def sync_and_burn_subtitles(
                 force_subtitles=False,
             )
             burn_ass_onto_vertical(
-        vertical_mp4,
-        ass_path,
-        final_mp4,
-        use_nvenc=settings.use_nvenc,
-        normalize_audio=normalize_audio,
-    )
+                vertical_mp4,
+                ass_path,
+                final_mp4,
+                use_nvenc=settings.use_nvenc,
+                normalize_audio=normalize_audio,
+            )
             update_clip_status(
                 settings.db_path,
                 clip_id,
@@ -473,6 +484,33 @@ def sync_and_burn_subtitles(
         words = [w for seg in segs for w in (seg.get("words") or [])]
 
     if not words:
+        if has_overlay:
+            generate_ass_file(
+                [],
+                ass_path,
+                hook_title=clip.get("hook") or None,
+                preset=preset,
+                layout_mode=layout_mode,
+                clip_duration_sec=clip_dur,
+                watermark=active_watermark,
+                force_subtitles=False,
+            )
+            burn_ass_onto_vertical(
+                vertical_mp4,
+                ass_path,
+                final_mp4,
+                use_nvenc=settings.use_nvenc,
+                normalize_audio=normalize_audio,
+            )
+            update_clip_status(
+                settings.db_path,
+                clip_id,
+                "subtitled",
+                ass_path=str(ass_path),
+                final_path=str(final_mp4),
+            )
+            return final_mp4
+
         # Se nao houver fala no clipe (ex: highlight puramente visual/musica), copia sem erro
         log_step(
             "3/4 Subtitle Sync",
@@ -486,10 +524,14 @@ def sync_and_burn_subtitles(
     highlights = _local_highlight_words(words)
     if use_llm_highlights and llm is not None:
         text = " ".join(str(w["word"]) for w in words)
+        guidance = format_agent_guidance(settings.base_dir, "subtitle_sync")
+        sub_prompt = f"Escolha ate 10 palavras de maior impacto para destacar em amarelo:\n{text}"
+        if guidance:
+            sub_prompt = f"{sub_prompt}\n\n{guidance}"
         plan = llm.generate_structured(
             agent_name="subtitle_sync",
             model=settings.model_fast,
-            prompt=f"Escolha ate 10 palavras de maior impacto para destacar em amarelo:\n{text}",
+            prompt=sub_prompt,
             response_schema=CaptionHighlightPlan,
             temperature=0.1,
             vod_id=clip.get("vod_id"),

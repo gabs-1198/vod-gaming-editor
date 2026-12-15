@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+import logging
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+logger = logging.getLogger("vod_editor.game_presets")
 
 
 @dataclass(frozen=True)
@@ -204,8 +209,49 @@ _PRESETS: dict[str, GameEditPreset] = {
     "deadlock": _DEADLOCK_PRESET,
 }
 
+_DEFAULT_PRESETS_DIR = Path(__file__).resolve().parent.parent / "presets"
 
-def get_game_preset(game: str | None) -> GameEditPreset:
-    """Retorna o preset de edicao para o jogo informado (ou 'default')."""
+
+def _load_custom_presets(presets_dir: Path | None = None) -> dict[str, GameEditPreset]:
+    """Carrega presets JSON customizados de presets/*.json sem precisar editar codigo."""
+    target_dir = presets_dir or _DEFAULT_PRESETS_DIR
+    custom: dict[str, GameEditPreset] = {}
+    if not target_dir.exists() or not target_dir.is_dir():
+        return custom
+
+    base_fields = asdict(_GENERIC_PRESET)
+    valid_keys = set(base_fields.keys())
+    for json_file in sorted(target_dir.glob("*.json")):
+        try:
+            raw = json.loads(json_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                continue
+            aliases = raw.pop("aliases", [])
+            game_key = str(raw.get("game") or json_file.stem).strip().lower()
+            merged = dict(base_fields)
+            for k, v in raw.items():
+                if k in valid_keys:
+                    merged[k] = v
+            merged["game"] = game_key
+            merged.setdefault("style_name", game_key)
+            preset = GameEditPreset(**merged)
+            custom[game_key] = preset
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    a_key = str(alias).strip().lower()
+                    if a_key:
+                        custom[a_key] = preset
+        except Exception as exc:
+            logger.warning("Ignorando preset customizado invalido (%s): %s", json_file.name, exc)
+    return custom
+
+
+def get_game_preset(game: str | None, presets_dir: Path | None = None) -> GameEditPreset:
+    """Retorna o preset de edicao para o jogo informado (priorizando presets/*.json)."""
     key = (game or "").strip().lower()
+    if not key:
+        return _GENERIC_PRESET
+    custom = _load_custom_presets(presets_dir)
+    if key in custom:
+        return custom[key]
     return _PRESETS.get(key, _GENERIC_PRESET)

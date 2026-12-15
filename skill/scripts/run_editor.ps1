@@ -4,9 +4,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$EngineRoot = "C:\Users\Usuario\Downloads\Projetos\editor"
+$DefaultEngine = Join-Path $env:USERPROFILE "Downloads\Projetos\editor"
+$RepoEngine = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$EngineRoot = if (Test-Path (Join-Path $RepoEngine "main.py")) { $RepoEngine } else { $DefaultEngine }
 $LocalPython = Join-Path $EngineRoot ".venv\Scripts\python.exe"
-$SharedPython = "C:\Users\Usuario\Downloads\Projetos\skills\video-agents\.venv\Scripts\python.exe"
+$SharedPython = Join-Path $env:USERPROFILE "Downloads\Projetos\skills\video-agents\.venv\Scripts\python.exe"
 $MainPy = Join-Path $EngineRoot "main.py"
 
 if (Test-Path $LocalPython) {

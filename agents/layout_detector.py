@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from config import Settings, log_step
 from core.media import extract_single_frame, probe_video
+from core.prompt_registry import format_agent_guidance
 from db import get_vod_layout, save_vod_layout
 from llm_client import GeminiClient
 
@@ -85,6 +86,9 @@ def detect_vod_layout(
         "- Se houver apenas gameplay sem webcam, use 'gameplay_blurred_bg'.\n"
         "- Se for apenas pessoa falando na camera sem jogo, use 'talking_head' e informe speaker_cx."
     )
+    guidance = format_agent_guidance(settings.base_dir, "layout_detector")
+    if guidance:
+        prompt = f"{prompt}\n\n{guidance}"
     log_step("LayoutDetector", f"Detectando layout em 1 frame ({settings.model_fast})...", settings.logs_dir)
     plan = llm.generate_multimodal_structured(
         agent_name="layout_detector",

@@ -15,6 +15,7 @@ from core.media import (
     extract_stream_copy,
     probe_video,
 )
+from core.prompt_registry import format_agent_guidance
 from db import replace_matches
 from llm_client import GeminiClient
 
@@ -135,6 +136,9 @@ def split_matches(
         + "\n\nIdentifique cada partida (inicio quando o mapa/gameplay comeca, fim quando termina ou volta ao lobby).\n"
         "Ignore filas, menus e telas de pausa longas entre partidas. Se todo o video for 1 partida, retorne 1 partida."
     )
+    guidance = format_agent_guidance(settings.base_dir, "match_splitter")
+    if guidance:
+        prompt = f"{prompt}\n\n{guidance}"
 
     parts: list = [types.Part.from_text(text=prompt)]
     for _, sheet_path in sheets:

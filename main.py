@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from rich.console import Console
@@ -87,13 +88,16 @@ def _produce_approved_clips(
     watermark: str | None = None,
     normalize_audio: bool = True,
     verify_output: bool = True,
+    workers: int = 1,
+    quiet: bool = False,
 ) -> list[Path]:
     approved = list_clips(settings.db_path, vod_id=vod_id, status="approved")
     if clip_ids is not None:
         wanted = set(clip_ids)
         approved = [c for c in approved if int(c["id"]) in wanted]
     if not approved:
-        console.print("[yellow]Nenhum clipe com status 'approved' para editar.[/yellow]")
+        if not quiet:
+            console.print("[yellow]Nenhum clipe com status 'approved' para editar.[/yellow]")
         return []
 
     llm: GeminiClient | None = None
@@ -105,14 +109,14 @@ def _produce_approved_clips(
         or (noise_db is not None)
         or (min_silence_sec is not None)
     )
-    produced: list[Path] = []
 
-    for clip in approved:
+    def _process_one(clip: dict) -> Path | None:
         c_vod_id = str(clip["vod_id"])
         vod = get_vod(settings.db_path, c_vod_id)
         if not vod or not Path(vod["source_path"]).exists():
-            console.print(f"[red]VOD fonte nao encontrado para clipe #{clip['id']}.[/red]")
-            continue
+            if not quiet:
+                console.print(f"[red]VOD fonte nao encontrado para clipe #{clip['id']}.[/red]")
+            return None
 
         vod_path = Path(vod["source_path"])
         clip_game = str(vod.get("game") or "generic")
@@ -168,28 +172,66 @@ def _produce_approved_clips(
             preset=preset,
             normalize_audio=normalize_audio,
         )
-        if skip_subtitles:
+        active_watermark = watermark if watermark is not None else settings.channel_watermark
+        has_overlay = bool((preset.show_hook_banner and clip.get("hook")) or (active_watermark and active_watermark.strip()))
+        if skip_subtitles and not has_overlay:
             if verify_output:
                 verify_rendered_clip(vertical_mp4, settings)
-            produced.append(vertical_mp4)
-            console.print(f"[green]Clipe #{clip['id']} formatado (sem legenda):[/green] {vertical_mp4}")
-            continue
+            if not quiet:
+                console.print(f"[green]Clipe #{clip['id']} formatado (sem legenda):[/green] {vertical_mp4}")
+            return vertical_mp4
+
         clip["vertical_path"] = str(vertical_mp4)
         final_mp4 = sync_and_burn_subtitles(
             clip,
             settings,
             llm=llm,
-            use_llm_highlights=llm_captions,
+            use_llm_highlights=llm_captions and not skip_subtitles,
             game=clip_game,
             layout_mode=layout_plan.layout_mode,
+            suppress_spoken_subtitles=skip_subtitles,
             watermark=watermark,
         )
         if verify_output:
             vr = verify_rendered_clip(final_mp4, settings)
-            if not vr.passed:
+            if not vr.passed and not quiet:
                 console.print(f"[yellow]Aviso de verificacao no clipe #{clip['id']}:[/yellow] {', '.join(vr.issues)}")
-        produced.append(final_mp4)
-        console.print(f"[green]Clipe #{clip['id']} finalizado:[/green] {final_mp4}")
+        if not quiet:
+            label = "formatado (overlay sem legenda falada)" if skip_subtitles else "finalizado"
+            console.print(f"[green]Clipe #{clip['id']} {label}:[/green] {final_mp4}")
+        return final_mp4
+
+    eff_workers = max(1, int(workers))
+    if eff_workers > 1 and len(approved) > 1:
+        # Aquece o cache de layout sequencialmente por VOD antes de paralelizar FFmpeg/Whisper
+        seen_vods: set[str] = set()
+        for clip in approved:
+            c_vod_id = str(clip["vod_id"])
+            if c_vod_id in seen_vods:
+                continue
+            seen_vods.add(c_vod_id)
+            vod = get_vod(settings.db_path, c_vod_id)
+            if vod and Path(vod["source_path"]).exists():
+                clip_game = str(vod.get("game") or "generic")
+                preset = get_game_preset(clip_game)
+                eff_lay = preset.preferred_layout if (layout_override == "auto" and preset.preferred_layout) else layout_override
+                detect_vod_layout(
+                    Path(vod["source_path"]),
+                    c_vod_id,
+                    settings=settings,
+                    llm=llm,
+                    layout_override=eff_lay,
+                    sample_sec=(float(clip["start_sec"]) + float(clip["end_sec"])) * 0.5,
+                )
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            results = list(pool.map(_process_one, approved))
+        return [p for p in results if p is not None]
+
+    produced: list[Path] = []
+    for clip in approved:
+        res = _process_one(clip)
+        if res is not None:
+            produced.append(res)
     return produced
 
 
@@ -266,6 +308,7 @@ def cmd_process(args: argparse.Namespace, settings: Settings) -> int:
             watermark=args.watermark,
             normalize_audio=not args.no_loudnorm,
             verify_output=not args.no_verify,
+            workers=args.workers,
         )
     elif candidates:
         if args.cut_dead_time:
@@ -281,7 +324,7 @@ def cmd_process(args: argparse.Namespace, settings: Settings) -> int:
         dt_flag = " --cut-dead-time" if args.cut_dead_time else ""
         console.print(
             f"\n[bold]Proximo passo:[/bold] aprove os clipes desejados com "
-            f"`python main.py approve <ids>` e rode `python main.py produce --vod-id {vod_id}{dt_flag}`."
+            f"`approve <ids>` e rode `produce --vod-id {vod_id}{dt_flag}` (via run_editor.ps1 ou main.py)."
         )
     return 0
 
@@ -342,7 +385,10 @@ def cmd_watch(args: argparse.Namespace, settings: Settings) -> int:
         settings=settings,
         llm=llm,
     )
-    _print_clips_table(candidates)
+    if getattr(args, "json_output", False):
+        console.print_json(json.dumps(candidates, ensure_ascii=False))
+    else:
+        _print_clips_table(candidates)
     return 0
 
 
@@ -350,10 +396,16 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
     if args.reject_ids:
         tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
         count = reject_clips(settings.db_path, [int(x) for x in args.reject_ids], tags=tags, note=args.note or "")
-        console.print(f"[yellow]{count} clipe(s) rejeitado(s) (tags={tags or ['nenhuma']}).[/yellow]")
+        if getattr(args, "json_output", False):
+            console.print_json(json.dumps({"rejected": count, "tags": tags}, ensure_ascii=False))
+        else:
+            console.print(f"[yellow]{count} clipe(s) rejeitado(s) (tags={tags or ['nenhuma']}).[/yellow]")
         return 0
 
     clips = list_clips(settings.db_path, vod_id=args.vod_id, status=args.status)
+    if getattr(args, "json_output", False):
+        console.print_json(json.dumps(clips, ensure_ascii=False))
+        return 0
     if not clips:
         console.print("[yellow]Nenhum clipe encontrado para revisao.[/yellow]")
         return 0
@@ -394,7 +446,8 @@ def cmd_approve(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_produce(args: argparse.Namespace, settings: Settings) -> int:
-    _produce_approved_clips(
+    as_json = bool(getattr(args, "json_output", False))
+    produced = _produce_approved_clips(
         settings,
         vod_id=args.vod_id,
         layout_override=args.layout,
@@ -407,7 +460,11 @@ def cmd_produce(args: argparse.Namespace, settings: Settings) -> int:
         watermark=args.watermark,
         normalize_audio=not args.no_loudnorm,
         verify_output=not args.no_verify,
+        workers=args.workers,
+        quiet=as_json,
     )
+    if as_json:
+        console.print_json(json.dumps({"produced": [str(p) for p in produced]}, ensure_ascii=False))
     return 0
 
 
@@ -440,7 +497,8 @@ def cmd_format_clip(args: argparse.Namespace, settings: Settings) -> int:
         reason="Formatacao direta via format-clip",
         status="approved",
     )
-    _produce_approved_clips(
+    as_json = bool(getattr(args, "json_output", False))
+    produced = _produce_approved_clips(
         settings,
         vod_id=vod_id,
         clip_ids=[clip_id],
@@ -454,7 +512,12 @@ def cmd_format_clip(args: argparse.Namespace, settings: Settings) -> int:
         watermark=args.watermark,
         normalize_audio=not args.no_loudnorm,
         verify_output=not args.no_verify,
+        quiet=as_json,
     )
+    if as_json:
+        console.print_json(
+            json.dumps({"clip_id": clip_id, "produced": [str(p) for p in produced]}, ensure_ascii=False)
+        )
     return 0
 
 
@@ -484,6 +547,7 @@ def cmd_subtitle_clip(args: argparse.Namespace, settings: Settings) -> int:
         return 1
     clip["vertical_path"] = str(clip_path.resolve())
     llm = GeminiClient(settings) if args.llm_captions else None
+    normalize_audio = not getattr(args, "no_loudnorm", False)
     final_mp4 = sync_and_burn_subtitles(
         clip,
         settings,
@@ -492,7 +556,7 @@ def cmd_subtitle_clip(args: argparse.Namespace, settings: Settings) -> int:
         game=args.game,
         force_subtitles=True,
         watermark=args.watermark,
-        normalize_audio=args.loudnorm,
+        normalize_audio=normalize_audio,
     )
     console.print(f"[green]Clipe legendado finalizado:[/green] {final_mp4}")
     return 0
@@ -514,8 +578,12 @@ def cmd_detect_layout(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-def cmd_stats(settings: Settings) -> int:
+def cmd_stats(args: argparse.Namespace, settings: Settings) -> int:
     rows = get_token_stats(settings.db_path)
+    run_rows = get_agent_run_stats(settings.db_path)
+    if getattr(args, "json_output", False):
+        console.print_json(json.dumps({"tokens": rows, "runs": run_rows}, ensure_ascii=False))
+        return 0
     if rows:
         table = Table(title="Consumo de Tokens por Agente")
         table.add_column("Agente", style="cyan")
@@ -535,7 +603,6 @@ def cmd_stats(settings: Settings) -> int:
     else:
         console.print("[yellow]Nenhum consumo de tokens registrado ainda.[/yellow]")
 
-    run_rows = get_agent_run_stats(settings.db_path)
     if run_rows:
         r_table = Table(title="Performance de Execucao por Agente")
         r_table.add_column("Agente", style="cyan")
@@ -602,7 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_proc = sub.add_parser("process", help="Pipeline completo configuravel (opcionais + watcher + aprovacao/edicao)")
     p_proc.add_argument("vod_path", help="Caminho do arquivo MP4/MKV")
-    p_proc.add_argument("--game", default="auto", choices=["auto", "lol", "valorant", "deadlock", "generic"])
+    p_proc.add_argument("--game", default="auto", help="Jogo/preset (auto, lol, valorant, deadlock, generic ou presets/<jogo>.json)")
     p_proc.add_argument("--split-matches", action="store_true", help="Ativa Agente Opcional 1 (Separador de Partidas)")
     p_proc.add_argument("--export-matches", action="store_true", help="Exporta cada partida com -c copy")
     p_proc.add_argument(
@@ -639,10 +706,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
     p_proc.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
     p_proc.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
+    p_proc.add_argument("--workers", type=int, default=1, help="Numero de workers paralelos para editar/legendar clipes")
 
     p_split = sub.add_parser("split-matches", help="Executa apenas o Agente Opcional 1 (Separador de Partidas)")
     p_split.add_argument("vod_path")
-    p_split.add_argument("--game", default="auto", choices=["auto", "lol", "valorant", "deadlock", "generic"])
+    p_split.add_argument("--game", default="auto", help="Jogo/preset (auto, lol, valorant, deadlock, generic ou presets/<jogo>.json)")
     p_split.add_argument("--export-matches", action="store_true")
 
     p_dead = sub.add_parser("cut-dead-time", help="Executa apenas o Agente Opcional 2 (0 tokens)")
@@ -667,6 +735,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--verify-visual", action="store_true")
     p_watch.add_argument("--preview-candidates", action="store_true")
     p_watch.add_argument("--auto-approve", action="store_true")
+    p_watch.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
 
     p_rev = sub.add_parser("review", help="Lista e revisa clipes candidatos no terminal")
     p_rev.add_argument("--vod-id", default=None)
@@ -675,6 +744,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--reject", dest="reject_ids", nargs="+", type=int, help="Rejeita clipes por ID")
     p_rev.add_argument("--tags", default="", help="Tags de falha separadas por virgula (ex: gancho_fraco,legenda_ruim)")
     p_rev.add_argument("--note", default="", help="Observacao opcional da rejeicao")
+    p_rev.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
 
     p_app = sub.add_parser("approve", help="Aprova clipes por ID para irem ao Editor Vertical + Legenda")
     p_app.add_argument("clip_ids", nargs="*", help="IDs dos clipes")
@@ -697,13 +767,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_prod.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
     p_prod.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
     p_prod.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
+    p_prod.add_argument("--workers", type=int, default=1, help="Numero de workers paralelos para editar/legendar clipes")
+    p_prod.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
 
     p_fmt = sub.add_parser(
         "format-clip",
         help="Formata um clipe ja existente para vertical 9:16 (TikTok/Reels/Shorts), pulando o VOD Watcher",
     )
     p_fmt.add_argument("clip_path", help="Caminho do clipe MP4/MKV ja existente")
-    p_fmt.add_argument("--game", default="auto", choices=["auto", "lol", "valorant", "deadlock", "generic"])
+    p_fmt.add_argument("--game", default="auto", help="Jogo/preset (auto, lol, valorant, deadlock, generic ou presets/<jogo>.json)")
     p_fmt.add_argument(
         "--layout",
         default="auto",
@@ -722,18 +794,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmt.add_argument("--title", default="", help="Titulo opcional para nomear o arquivo de saida")
     p_fmt.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
     p_fmt.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
+    p_fmt.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
 
     p_sub = sub.add_parser(
         "subtitle-clip",
         help="Gera e queima legendas sincronizadas em um clipe existente sem recorte vertical",
     )
     p_sub.add_argument("clip_path", help="Caminho do clipe MP4/MKV")
-    p_sub.add_argument("--game", default="auto", choices=["auto", "lol", "valorant", "deadlock", "generic"])
+    p_sub.add_argument("--game", default="auto", help="Jogo/preset (auto, lol, valorant, deadlock, generic ou presets/<jogo>.json)")
     p_sub.add_argument("--llm-captions", action="store_true", help="Usa Gemini para escolher destaques na legenda")
     p_sub.add_argument("--hook", default="", help="Texto opcional de gancho no topo nos primeiros segundos")
     p_sub.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
     p_sub.add_argument("--title", default="", help="Titulo opcional do clipe")
-    p_sub.add_argument("--loudnorm", action="store_true", help="Normaliza o audio para -14 LUFS")
+    p_sub.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
+    p_sub.add_argument("--loudnorm", action="store_true", help=argparse.SUPPRESS)
 
     p_lay = sub.add_parser(
         "detect-layout",
@@ -742,7 +816,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_lay.add_argument("video_path", help="Caminho do video MP4/MKV")
     p_lay.add_argument("--sample-sec", type=float, default=None, help="Segundo opcional para extrair o frame")
 
-    sub.add_parser("stats", help="Mostra consumo de tokens e performance por agente")
+    p_stats = sub.add_parser("stats", help="Mostra consumo de tokens e performance por agente")
+    p_stats.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
 
     p_met = sub.add_parser("log-metrics", help="Registra metricas pos-publicacao de um clipe")
     p_met.add_argument("--clip-id", type=int, required=True)
@@ -796,7 +871,7 @@ def main() -> int:
     if args.command == "detect-layout":
         return cmd_detect_layout(args, settings)
     if args.command == "stats":
-        return cmd_stats(settings)
+        return cmd_stats(args, settings)
     if args.command == "log-metrics":
         return cmd_log_metrics(args, settings)
     if args.command == "self-improve":
