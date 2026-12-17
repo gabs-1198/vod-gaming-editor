@@ -320,6 +320,7 @@ function Show-Header {
     Write-Host "  [15] Abrir Pasta output\ e Ver Status/Log"
     Write-Host "  [16] Ver Presets de Edicao por Jogo          (game_presets)"
     Write-Host "  [17] Metricas e Auto-Melhoria de Agentes     (log-metrics / self-improve)"
+    Write-Host "  [18] Agente de Qualidade de Audio            (audio-quality - nivelar/normalizar)"
     Write-Host ""
     Write-Host "  [C] Trocar caminho do clipe   |   [0] Sair" -ForegroundColor DarkCyan
     Write-Host "==================================================================" -ForegroundColor Cyan
@@ -653,6 +654,29 @@ while ($true) {
             } else {
                 Invoke-EditorCommand -CliArgs @("self-improve") -Label "Diagnostico de Auto-Melhoria (self-improve)"
             }
+        }
+        "18" {
+            if (-not (Ensure-ClipSelected ([ref]$activeClip))) { break }
+            $cli = New-Object System.Collections.Generic.List[string]
+            $cli.Add("audio-quality")
+            $cli.Add($activeClip)
+            $aqAction = Read-Choice -Title "Acao do Agente de Audio:" -Options @("Processar (nivelar + normalizar)", "Apenas analisar (--analyze-only)") -DefaultIndex 0
+            $aqProf = Read-Choice -Title "Perfil de audio (--profile):" -Options @("social", "youtube", "podcast", "broadcast") -DefaultIndex 0
+            $cli.Add("--profile"); $cli.Add($aqProf)
+            if ($aqAction -like "*--analyze-only*") {
+                $cli.Add("--analyze-only")
+            } else {
+                $aqMode = Read-Choice -Title "Modo (--mode):" -Options @("auto", "level", "normalize") -DefaultIndex 0
+                $cli.Add("--mode"); $cli.Add($aqMode)
+                if ($aqMode -ne "normalize") {
+                    $aqStr = Read-Choice -Title "Intensidade do nivelamento (--strength):" -Options @("balanced", "gentle", "aggressive") -DefaultIndex 0
+                    $cli.Add("--strength"); $cli.Add($aqStr)
+                }
+                if (Read-YesNo -Prompt "Substituir arquivo original (--in-place)?" -DefaultYes $false) {
+                    $cli.Add("--in-place")
+                }
+            }
+            Invoke-EditorCommand -CliArgs $cli.ToArray() -Label "Agente de Qualidade de Audio (audio-quality)"
         }
         "C" {
             $activeClip = Prompt-ClipPath

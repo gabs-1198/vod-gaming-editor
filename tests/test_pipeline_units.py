@@ -12,6 +12,7 @@ import agents.vod_watcher as vod_watcher
 import main as cli_main
 import numpy as np
 
+from agents.audio_quality import analyze_audio_quality, process_video_audio
 from agents.dead_time_cutter import cut_dead_time_video, detect_keep_segments, remap_timestamp
 from agents.layout_detector import NormalizedBox, VodLayoutPlan, detect_vod_layout
 from agents.match_splitter import DetectedMatch, MatchSplitReport, split_matches
@@ -969,6 +970,113 @@ class TestVodGamingEditorPipeline(unittest.TestCase):
         self.assertIn("tokens", parsed_payloads[2])      # stats
         self.assertIn("produced", parsed_payloads[3])    # produce
         self.assertIn("clip_id", parsed_payloads[4])     # format-clip
+
+    def test_audio_quality_agent_analyze_level_normalize_and_cli(self) -> None:
+        import json as _json
+
+        ffmpeg_exe = get_ffmpeg_path()
+
+        def _make_audio_test_clip(name: str, filter_complex: str, *, with_audio: bool = True) -> Path:
+            out_path = self.root / name
+            cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[v]",
+            ]
+            if with_audio:
+                cmd.extend(["-map", "[a]", "-c:a", "aac"])
+            cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", str(out_path)])
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0 or not out_path.exists():
+                raise RuntimeError(f"Falha ao criar video de audio sintetico ({name}): {res.stderr}")
+            return out_path
+
+        # 1. Video muito baixo (~-37 LUFS): deve detectar too_quiet e normalizar para ~-14 LUFS
+        quiet_mp4 = _make_audio_test_clip(
+            "quiet.mp4",
+            "color=c=blue:s=320x240:d=4[v];sine=frequency=440:duration=4,volume=0.02[a]",
+        )
+        q_report = analyze_audio_quality(quiet_mp4, profile="social")
+        self.assertTrue(q_report.has_audio)
+        self.assertIn("too_quiet", q_report.issues)
+        self.assertTrue(q_report.needs_processing)
+
+        q_out = self.root / "quiet_norm.mp4"
+        q_res = process_video_audio(quiet_mp4, output_path=q_out, settings=self.settings, profile="social")
+        self.assertTrue(q_res.processed)
+        self.assertTrue(q_res.normalized)
+        self.assertTrue(q_out.exists())
+        self.assertIsNotNone(q_res.after)
+        assert q_res.after is not None
+        self.assertGreaterEqual(q_res.after.input_i, -16.5)
+        self.assertLessEqual(q_res.after.input_i, -11.5)
+        q_info = probe_video(q_out)
+        self.assertEqual((q_info.width, q_info.height), (320, 240))
+        self.assertGreaterEqual(q_info.duration_sec, 3.5)
+
+        # 2. Video ja normalizado em mode='auto': deve pular sem reprocessar
+        skip_res = process_video_audio(q_out, output_path=self.root / "quiet_skip.mp4", profile="social", mode="auto")
+        self.assertFalse(skip_res.processed)
+        self.assertEqual(skip_res.status, "skipped")
+
+        # 3. Video com grande variacao dinamica (4s baixo + 4s alto): deve nivelar e normalizar
+        dyn_mp4 = _make_audio_test_clip(
+            "dynamic.mp4",
+            "color=c=green:s=320x240:d=8[v];"
+            "sine=frequency=440:duration=4,volume=0.12[a0];"
+            "sine=frequency=440:duration=4,volume=0.85[a1];"
+            "[a0][a1]concat=n=2:v=0:a=1[a]",
+        )
+        d_report = analyze_audio_quality(dyn_mp4, profile="social")
+        self.assertIn("high_dynamics", d_report.issues)
+        self.assertEqual(d_report.recommended_mode, "level_and_normalize")
+
+        d_out = self.root / "dynamic_leveled.mp4"
+        d_res = process_video_audio(dyn_mp4, output_path=d_out, settings=self.settings, profile="social", mode="auto")
+        self.assertTrue(d_res.processed)
+        self.assertTrue(d_res.leveled)
+        self.assertTrue(d_res.normalized)
+        self.assertEqual(d_res.status, "leveled_and_normalized")
+        self.assertIsNotNone(d_res.after)
+        assert d_res.after is not None
+        assert d_res.before is not None
+        self.assertLess(d_res.after.input_lra, d_res.before.input_lra)
+        self.assertGreaterEqual(d_res.after.input_i, -16.5)
+        self.assertLessEqual(d_res.after.input_i, -11.5)
+
+        # 4. Video sem audio: nao deve falhar
+        silent_vid = _make_audio_test_clip("no_audio.mp4", "color=c=black:s=320x240:d=2[v]", with_audio=False)
+        no_audio_res = process_video_audio(silent_vid, output_path=self.root / "no_audio_out.mp4")
+        self.assertFalse(no_audio_res.processed)
+        self.assertEqual(no_audio_res.status, "no_audio")
+
+        # 5. CLI audio-quality (--analyze-only --json e --out)
+        parser = cli_main.build_parser()
+        json_outputs: list[str] = []
+        with patch.object(cli_main.console, "print_json", side_effect=json_outputs.append):
+            rc1 = cli_main.cmd_audio_quality(
+                parser.parse_args(["audio-quality", str(quiet_mp4), "--analyze-only", "--json"]),
+                self.settings,
+            )
+            cli_out = self.root / "cli_audio_out.mp4"
+            rc2 = cli_main.cmd_audio_quality(
+                parser.parse_args(["audio-quality", str(quiet_mp4), "--out", str(cli_out), "--json"]),
+                self.settings,
+            )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertTrue(cli_out.exists())
+        analyze_payload = _json.loads(json_outputs[0])
+        proc_payload = _json.loads(json_outputs[1])
+        self.assertEqual(analyze_payload["profile"], "social")
+        self.assertTrue(proc_payload["processed"])
 
 
 if __name__ == "__main__":

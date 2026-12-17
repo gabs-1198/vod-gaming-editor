@@ -19,9 +19,11 @@ Pipeline multi-agente otimizado para **máxima velocidade** e **economia extrema
    - Roda **sempre depois** do Editor Vertical sobre o `*_vertical.mp4`, garantindo sincronia exata entre áudio e legenda mesmo após cortes de tempo morto (`*_final.mp4`), com destaque karaoke palavra-a-palavra, filtro de *fillers*, tipografia/posição na safe-area (≥280px na base) e exportação automática de sidecar `.srt` e `.vtt`.
 7. **[Core 4] `quality_verifier.py` (0 tokens)**:
    - Valida automaticamente cada clipe produzido (resolução `1080x1920`, áudio, duração) e gera um contact sheet `*_verify.jpg` de 4 frames (desativável com `--no-verify`).
-8. **Auto-Melhoria (`prompt_registry.py`, `log-metrics`, `self-improve`)**:
+8. **[Opcional 3 / Integrado] `audio_quality.py` (`audio-quality`, 0 tokens)**:
+   - Analisa sonoridade EBU R128 (LUFS, True Peak, LRA), aplica nivelamento dinâmico (`acompressor` + `dynaudnorm`) quando há grande variação de volume e normaliza em 2 passagens (`loudnorm` linear) sem re-encodar o vídeo (`-c:v copy`).
+9. **Auto-Melhoria (`prompt_registry.py`, `log-metrics`, `self-improve`)**:
    - Permite rejeitar clipes com tags de falha (`review --reject <ids> --tags ...`), registrar métricas pós-publicação (`log-metrics`) e evoluir/reverter prompts versionados (`self-improve --apply`, `prompt-history`, `prompt-rollback`).
-   - Áudio normalizado automaticamente para `-14 LUFS` no Editor Vertical (desativável com `--no-loudnorm`).
+   - Áudio nivelado e normalizado automaticamente para `-14 LUFS` (perfil `social`) após o Editor Vertical (configurável via `--audio-profile` / `--audio-mode` / `--audio-strength` e desativável com `--no-loudnorm`).
 
 ## Presets Automáticos por Jogo (`--game`)
 
@@ -58,6 +60,11 @@ python main.py format-clip "D:\clipes\jogada_pronta.mp4" --layout gameplay_blurr
 # 7. Apenas legendar um clipe existente (sem recorte vertical) ou detectar layout
 python main.py subtitle-clip "D:\clipes\clipe_vertical.mp4" --llm-captions
 python main.py detect-layout "D:\vods\gameplay.mp4"
+
+# 8. Analisar, nivelar e normalizar audio de qualquer video (0 tokens, sem re-encode de video)
+python main.py audio-quality "D:\clipes\jogada.mp4" --analyze-only
+python main.py audio-quality "D:\clipes\jogada.mp4" --profile social --mode auto
+python main.py audio-quality "D:\clipes\podcast.mp4" --profile podcast --mode level --strength balanced --in-place
 
 # 8. Feedback, metricas pos-publicacao e auto-melhoria de prompts
 python main.py review --reject 4 --tags gancho_fraco,legenda_ruim --note "Demorou para comecar"

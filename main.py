@@ -11,6 +11,12 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
+from agents.audio_quality import (
+    AUDIO_PROFILES,
+    LEVELING_STRENGTHS,
+    analyze_audio_quality,
+    process_video_audio,
+)
 from agents.dead_time_cutter import (
     cut_dead_time_video,
     detect_keep_segments,
@@ -87,6 +93,9 @@ def _produce_approved_clips(
     skip_subtitles: bool = False,
     watermark: str | None = None,
     normalize_audio: bool = True,
+    audio_profile: str = "social",
+    audio_mode: str = "auto",
+    audio_strength: str = "balanced",
     verify_output: bool = True,
     workers: int = 1,
     quiet: bool = False,
@@ -170,8 +179,17 @@ def _produce_approved_clips(
             keep_segments=keep_segs,
             game=clip_game,
             preset=preset,
-            normalize_audio=normalize_audio,
+            normalize_audio=False,
         )
+        if normalize_audio:
+            process_video_audio(
+                vertical_mp4,
+                settings=settings,
+                profile=audio_profile,
+                mode=audio_mode,
+                level_strength=audio_strength,
+                verify_after=False,
+            )
         active_watermark = watermark if watermark is not None else settings.channel_watermark
         has_overlay = bool((preset.show_hook_banner and clip.get("hook")) or (active_watermark and active_watermark.strip()))
         if skip_subtitles and not has_overlay:
@@ -307,6 +325,9 @@ def cmd_process(args: argparse.Namespace, settings: Settings) -> int:
             skip_subtitles=args.no_subtitles,
             watermark=args.watermark,
             normalize_audio=not args.no_loudnorm,
+            audio_profile=args.audio_profile,
+            audio_mode=args.audio_mode,
+            audio_strength=args.audio_strength,
             verify_output=not args.no_verify,
             workers=args.workers,
         )
@@ -459,6 +480,9 @@ def cmd_produce(args: argparse.Namespace, settings: Settings) -> int:
         skip_subtitles=args.no_subtitles,
         watermark=args.watermark,
         normalize_audio=not args.no_loudnorm,
+        audio_profile=args.audio_profile,
+        audio_mode=args.audio_mode,
+        audio_strength=args.audio_strength,
         verify_output=not args.no_verify,
         workers=args.workers,
         quiet=as_json,
@@ -511,6 +535,9 @@ def cmd_format_clip(args: argparse.Namespace, settings: Settings) -> int:
         skip_subtitles=args.no_subtitles,
         watermark=args.watermark,
         normalize_audio=not args.no_loudnorm,
+        audio_profile=args.audio_profile,
+        audio_mode=args.audio_mode,
+        audio_strength=args.audio_strength,
         verify_output=not args.no_verify,
         quiet=as_json,
     )
@@ -575,6 +602,84 @@ def cmd_detect_layout(args: argparse.Namespace, settings: Settings) -> int:
         sample_sec=args.sample_sec,
     )
     console.print_json(json.dumps(plan.model_dump(), ensure_ascii=False))
+    return 0
+
+
+def cmd_audio_quality(args: argparse.Namespace, settings: Settings) -> int:
+    video_path = Path(args.video_path)
+    as_json = bool(getattr(args, "json_output", False))
+
+    if args.analyze_only:
+        report = analyze_audio_quality(
+            video_path,
+            profile=args.profile,
+            target_lufs=args.target_lufs,
+            true_peak=args.true_peak,
+            target_lra=args.target_lra,
+        )
+        if as_json:
+            console.print_json(json.dumps(report.to_dict(), ensure_ascii=False))
+        else:
+            table = Table(title=f"Analise de Audio: {video_path.name}")
+            table.add_column("Metrica", style="cyan")
+            table.add_column("Valor")
+            if report.metrics:
+                table.add_row("Integrated Loudness", f"{report.metrics.input_i:.2f} LUFS (alvo {report.target_lufs:.1f})")
+                table.add_row("True Peak", f"{report.metrics.input_tp:.2f} dBTP (limite {report.true_peak:.1f})")
+                table.add_row("Loudness Range (LRA)", f"{report.metrics.input_lra:.2f} LU (max {report.max_lra:.1f})")
+            else:
+                table.add_row("Faixa de Audio", "Ausente")
+            table.add_row("Problemas", ", ".join(report.issues) if report.issues else "Nenhum")
+            table.add_row("Acao Recomendada", report.recommended_mode)
+            console.print(table)
+        return 0
+
+    if args.in_place:
+        out_path = video_path
+    elif args.out:
+        out_path = Path(args.out)
+    else:
+        out_path = video_path.with_name(f"{video_path.stem}_audio{video_path.suffix or '.mp4'}")
+
+    result = process_video_audio(
+        video_path,
+        output_path=out_path,
+        settings=settings,
+        profile=args.profile,
+        mode=args.mode,
+        target_lufs=args.target_lufs,
+        true_peak=args.true_peak,
+        target_lra=args.target_lra,
+        level_strength=args.strength,
+        verify_after=not args.no_verify,
+    )
+    if as_json:
+        console.print_json(json.dumps(result.to_dict(), ensure_ascii=False))
+        return 0
+
+    table = Table(title=f"Qualidade de Audio: {video_path.name}")
+    table.add_column("Etapa", style="cyan")
+    table.add_column("LUFS", justify="right")
+    table.add_column("True Peak", justify="right")
+    table.add_column("LRA", justify="right")
+    if result.before:
+        table.add_row(
+            "Antes",
+            f"{result.before.input_i:.2f}",
+            f"{result.before.input_tp:.2f} dBTP",
+            f"{result.before.input_lra:.2f} LU",
+        )
+    if result.after:
+        table.add_row(
+            "Depois",
+            f"{result.after.input_i:.2f}",
+            f"{result.after.input_tp:.2f} dBTP",
+            f"{result.after.input_lra:.2f} LU",
+        )
+    console.print(table)
+    console.print(
+        f"[green]Status:[/green] {result.status} | [green]Saida:[/green] {result.output_path}"
+    )
     return 0
 
 
@@ -705,6 +810,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_proc.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
     p_proc.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
+    p_proc.add_argument("--audio-profile", default="social", choices=list(AUDIO_PROFILES.keys()), help="Perfil de audio (social, youtube, podcast, broadcast)")
+    p_proc.add_argument("--audio-mode", default="auto", choices=["auto", "normalize", "level"], help="Modo do agente de audio (auto, normalize, level)")
+    p_proc.add_argument("--audio-strength", default="balanced", choices=list(LEVELING_STRENGTHS.keys()), help="Intensidade do nivelamento dinamico")
     p_proc.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
     p_proc.add_argument("--workers", type=int, default=1, help="Numero de workers paralelos para editar/legendar clipes")
 
@@ -766,6 +874,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prod.add_argument("--no-subtitles", action="store_true", help="Pula a etapa de legendas e gera apenas *_vertical.mp4")
     p_prod.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
     p_prod.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
+    p_prod.add_argument("--audio-profile", default="social", choices=list(AUDIO_PROFILES.keys()), help="Perfil de audio (social, youtube, podcast, broadcast)")
+    p_prod.add_argument("--audio-mode", default="auto", choices=["auto", "normalize", "level"], help="Modo do agente de audio (auto, normalize, level)")
+    p_prod.add_argument("--audio-strength", default="balanced", choices=list(LEVELING_STRENGTHS.keys()), help="Intensidade do nivelamento dinamico")
     p_prod.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
     p_prod.add_argument("--workers", type=int, default=1, help="Numero de workers paralelos para editar/legendar clipes")
     p_prod.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
@@ -793,6 +904,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmt.add_argument("--watermark", default=None, help="Texto opcional de marca d'agua (ex: 'TTV /seu_canal')")
     p_fmt.add_argument("--title", default="", help="Titulo opcional para nomear o arquivo de saida")
     p_fmt.add_argument("--no-loudnorm", action="store_true", help="Desativa normalizacao de audio (-14 LUFS)")
+    p_fmt.add_argument("--audio-profile", default="social", choices=list(AUDIO_PROFILES.keys()), help="Perfil de audio (social, youtube, podcast, broadcast)")
+    p_fmt.add_argument("--audio-mode", default="auto", choices=["auto", "normalize", "level"], help="Modo do agente de audio (auto, normalize, level)")
+    p_fmt.add_argument("--audio-strength", default="balanced", choices=list(LEVELING_STRENGTHS.keys()), help="Intensidade do nivelamento dinamico")
     p_fmt.add_argument("--no-verify", action="store_true", help="Pula verificacao pos-render e contact sheet")
     p_fmt.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
 
@@ -815,6 +929,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_lay.add_argument("video_path", help="Caminho do video MP4/MKV")
     p_lay.add_argument("--sample-sec", type=float, default=None, help="Segundo opcional para extrair o frame")
+
+    p_aq = sub.add_parser(
+        "audio-quality",
+        help="Analisa, nivela dinamicamente e normaliza o volume de um video (0 tokens)",
+    )
+    p_aq.add_argument("video_path", help="Caminho do video MP4/MKV")
+    p_aq.add_argument("--out", default="", help="Arquivo de saida (padrao: <nome>_audio.mp4)")
+    p_aq.add_argument("--in-place", action="store_true", help="Substitui o arquivo original")
+    p_aq.add_argument("--profile", default="social", choices=list(AUDIO_PROFILES.keys()), help="Perfil alvo (social, youtube, podcast, broadcast)")
+    p_aq.add_argument("--mode", default="auto", choices=["auto", "normalize", "level"], help="Modo: auto, normalize ou level")
+    p_aq.add_argument("--strength", default="balanced", choices=list(LEVELING_STRENGTHS.keys()), help="Forca do nivelamento (gentle, balanced, aggressive)")
+    p_aq.add_argument("--target-lufs", type=float, default=None, help="Alvo customizado de LUFS (ex: -14.0)")
+    p_aq.add_argument("--true-peak", type=float, default=None, help="Limite customizado de True Peak em dBTP (ex: -1.5)")
+    p_aq.add_argument("--target-lra", type=float, default=None, help="Alvo customizado de Loudness Range (LRA)")
+    p_aq.add_argument("--analyze-only", action="store_true", help="Apenas analisa e reporta metricas sem gravar arquivo")
+    p_aq.add_argument("--no-verify", action="store_true", help="Nao mede o audio apos o processamento")
+    p_aq.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
 
     p_stats = sub.add_parser("stats", help="Mostra consumo de tokens e performance por agente")
     p_stats.add_argument("--json", dest="json_output", action="store_true", help="Imprime resultado em JSON")
@@ -870,6 +1001,8 @@ def main() -> int:
         return cmd_subtitle_clip(args, settings)
     if args.command == "detect-layout":
         return cmd_detect_layout(args, settings)
+    if args.command == "audio-quality":
+        return cmd_audio_quality(args, settings)
     if args.command == "stats":
         return cmd_stats(args, settings)
     if args.command == "log-metrics":

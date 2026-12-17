@@ -67,6 +67,10 @@ $Editor = "$env:USERPROFILE\.agents\skills\vod-gaming-editor\scripts\run_editor.
 & $Editor subtitle-clip "D:\clipes\clipe_vertical.mp4" --game valorant --hook "OLHA ISSO"
 & $Editor detect-layout "D:\vods\gameplay.mp4"
 
+# 8. Qualidade de audio: analisar, nivelar dinamica e normalizar volume (0 tokens)
+& $Editor audio-quality "D:\clipes\jogada.mp4" --analyze-only --json
+& $Editor audio-quality "D:\clipes\jogada.mp4" --profile social --mode auto
+
 # 8. Ver consumo de tokens e performance por agente
 & $Editor stats --json
 
