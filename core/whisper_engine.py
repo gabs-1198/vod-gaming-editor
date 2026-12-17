@@ -126,6 +126,8 @@ def transcribe_window(
     language: str = "pt",
     word_timestamps: bool = True,
     offset_to_vod: bool = True,
+    initial_prompt: str | None = None,
+    hotwords: str | None = None,
 ) -> list[dict]:
     """Transcreve localmente um trecho (ou clipe inteiro) com timestamps por palavra."""
     audio_array = _load_audio_window_16k(video_path, start_sec=start_sec, duration_sec=duration_sec)
@@ -133,12 +135,17 @@ def transcribe_window(
         return []
 
     model = _get_whisper_model(model_size)
-    segments_iter, _ = model.transcribe(
-        audio_array,
-        language=language,
-        word_timestamps=word_timestamps,
-        vad_filter=True,
-    )
+    transcribe_kwargs: dict[str, object] = {
+        "language": language,
+        "word_timestamps": word_timestamps,
+        "vad_filter": True,
+    }
+    if initial_prompt and initial_prompt.strip():
+        transcribe_kwargs["initial_prompt"] = initial_prompt.strip()
+    if hotwords and hotwords.strip():
+        transcribe_kwargs["hotwords"] = hotwords.strip()
+
+    segments_iter, _ = model.transcribe(audio_array, **transcribe_kwargs)
 
     time_offset = start_sec if offset_to_vod else 0.0
     results: list[dict] = []

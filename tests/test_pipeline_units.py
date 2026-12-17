@@ -1078,6 +1078,127 @@ class TestVodGamingEditorPipeline(unittest.TestCase):
         self.assertEqual(analyze_payload["profile"], "social")
         self.assertTrue(proc_payload["processed"])
 
+    def test_gaming_vocab_normalization_prompts_and_subtitle_sync(self) -> None:
+        from agents.subtitle_sync import _local_highlight_words
+        from core.gaming_vocab import (
+            get_impact_words,
+            get_whisper_hotwords,
+            get_whisper_prompt,
+            normalize_gaming_words,
+            normalize_token,
+        )
+
+        # 1. Normalizacao com acentos e caixa alta
+        self.assertEqual(normalize_token("IMPOSSÍVEL!"), "impossivel")
+        self.assertEqual(normalize_token("Barão"), "barao")
+        self.assertEqual(normalize_token("ÉPICO?"), "epico")
+
+        # 2. Vocabulario por jogo/genero
+        self.assertIn("smite", get_impact_words("lol"))
+        self.assertIn("zhonya", get_impact_words("league"))
+        self.assertIn("vandal", get_impact_words("valorant"))
+        self.assertIn("spike", get_impact_words("val"))
+        self.assertIn("midboss", get_impact_words("deadlock"))
+        self.assertIn("rejuvenator", get_impact_words("deadlock"))
+        self.assertIn("wallbang", get_impact_words("fps"))
+        self.assertIn("splitpush", get_impact_words("moba"))
+        self.assertIn("pentakill", get_impact_words("generic"))
+
+        # 3. Prompts e hotwords concisos (< 150 palavras)
+        for game_key in ("lol", "valorant", "deadlock", "fps", "moba", "generic"):
+            prompt = get_whisper_prompt(game_key)
+            hotwords = get_whisper_hotwords(game_key)
+            self.assertTrue(prompt)
+            self.assertTrue(hotwords)
+            self.assertLess(len(prompt.split()), 150)
+
+        # 4. Correcao fonetica preservando timestamps, pontuacao e palavras comuns
+        raw_words = [
+            {"word": "Roubou", "start": 0.1, "end": 0.4},
+            {"word": "no", "start": 0.4, "end": 0.5},
+            {"word": "esmaite!", "start": 0.5, "end": 0.9},
+            {"word": "Depois", "start": 1.0, "end": 1.3},
+            {"word": "deu", "start": 1.3, "end": 1.5},
+            {"word": "ispaike?", "start": 1.5, "end": 1.9},
+            {"word": "e", "start": 1.9, "end": 2.0},
+            {"word": "rejuveneitor", "start": 2.0, "end": 2.5},
+        ]
+        fixed = normalize_gaming_words(raw_words, game="generic")
+        self.assertEqual([w["word"] for w in fixed], ["Roubou", "no", "smite!", "Depois", "deu", "spike?", "e", "rejuvenator"])
+        self.assertEqual(fixed[2]["start"], 0.5)
+        self.assertEqual(fixed[2]["end"], 0.9)
+        self.assertEqual(raw_words[2]["word"], "esmaite!")
+
+        # 5. Deduplicacao em _local_highlight_words + reconhecimento de acentos
+        dup_words = [
+            {"word": "IMPOSSÍVEL!", "start": 0.1, "end": 0.4},
+            {"word": "impossivel!", "start": 0.5, "end": 0.8},
+            {"word": "IMPOSSÍVEL!", "start": 0.9, "end": 1.2},
+            {"word": "Barão", "start": 1.3, "end": 1.6},
+            {"word": "smite", "start": 1.7, "end": 2.0},
+            {"word": "ace", "start": 2.1, "end": 2.4},
+        ]
+        hl = _local_highlight_words(dup_words, max_highlights=3, game="lol")
+        self.assertEqual(hl, {"impossivel", "barao", "smite"})
+
+        # 6. Integracao em sync_and_burn_subtitles passando initial_prompt/hotwords e normalizando tokens
+        upsert_vod(
+            self.settings.db_path,
+            vod_id="vod_vocab",
+            source_path=str(self.vod_path),
+            title="Vocab Test",
+            game="lol",
+            duration_sec=12.0,
+            width=640,
+            height=360,
+            fps=25.0,
+        )
+        clip_id = insert_clip(
+            self.settings.db_path,
+            vod_id="vod_vocab",
+            start_sec=0.0,
+            end_sec=3.0,
+            clip_type="jogada_boa",
+            virality_score=95,
+            hook="ROUBO INSANO",
+            suggested_title="Roubo no smite",
+            status="approved",
+        )
+        clip = get_clip(self.settings.db_path, clip_id)
+        assert clip is not None
+        layout = VodLayoutPlan(layout_mode="gameplay_blurred_bg", summary="Test")
+        vert = edit_approved_clip(clip, self.vod_path, layout, self.settings, game="lol")
+        clip["vertical_path"] = str(vert)
+
+        captured_kwargs: dict[str, object] = {}
+
+        def fake_transcribe_window(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return [
+                {
+                    "start": 0.1,
+                    "end": 1.5,
+                    "text": "Roubou no esmaite!",
+                    "words": [
+                        {"word": "Roubou", "start": 0.1, "end": 0.5},
+                        {"word": "no", "start": 0.5, "end": 0.7},
+                        {"word": "esmaite!", "start": 0.7, "end": 1.4},
+                    ],
+                }
+            ]
+
+        with patch("agents.subtitle_sync.transcribe_window", side_effect=fake_transcribe_window):
+            final_mp4 = sync_and_burn_subtitles(clip, self.settings, game="lol")
+
+        self.assertTrue(final_mp4.exists())
+        self.assertIn("Baron", str(captured_kwargs.get("initial_prompt") or ""))
+        self.assertIn("Smite", str(captured_kwargs.get("hotwords") or ""))
+        clip_after = get_clip(self.settings.db_path, clip_id)
+        assert clip_after is not None
+        ass_text = Path(clip_after["ass_path"]).read_text(encoding="utf-8")
+        self.assertIn("smite!", ass_text.lower())
+        self.assertNotIn("esmaite", ass_text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

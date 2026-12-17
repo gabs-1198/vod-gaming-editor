@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import subprocess
 import textwrap
 import time
@@ -13,6 +12,14 @@ from pydantic import BaseModel, Field
 
 from config import Settings, get_ffmpeg_path, log_step
 from core.game_presets import GameEditPreset, get_game_preset
+from core.gaming_vocab import (
+    ALL_GAMING_IMPACT_WORDS,
+    get_impact_words,
+    get_whisper_hotwords,
+    get_whisper_prompt,
+    normalize_gaming_words,
+    normalize_token,
+)
 from core.media import probe_video
 from core.prompt_registry import format_agent_guidance
 from core.whisper_engine import transcribe_window
@@ -21,32 +28,7 @@ from llm_client import GeminiClient
 
 logger = logging.getLogger("vod_editor.subtitle_sync")
 
-_GAMING_IMPACT_WORDS = {
-    "ace",
-    "clutch",
-    "pentakill",
-    "quadra",
-    "triple",
-    "headshot",
-    "ult",
-    "gg",
-    "insano",
-    "impossivel",
-    "caraca",
-    "nossa",
-    "mano",
-    "meu",
-    "deus",
-    "morri",
-    "matei",
-    "ganhou",
-    "ganhamos",
-    "oloko",
-    "absurdo",
-    "cuidado",
-    "corre",
-    "rapaz",
-}
+_GAMING_IMPACT_WORDS = set(ALL_GAMING_IMPACT_WORDS)
 
 
 _FILLER_WORDS = {
@@ -111,7 +93,7 @@ def _build_chunks(
         if not token:
             continue
         if drop_fillers:
-            clean_tok = re.sub(r"[^a-zA-Z0-9áàâãéêíóôõúç]", "", token).lower()
+            clean_tok = normalize_token(token)
             if clean_tok in _FILLER_WORDS:
                 continue
         w_len = len(token)
@@ -130,25 +112,31 @@ def _build_chunks(
     return chunks
 
 
-def _local_highlight_words(words: list[dict], max_highlights: int = 10) -> set[str]:
+def _local_highlight_words(
+    words: list[dict],
+    max_highlights: int = 10,
+    *,
+    game: str | None = None,
+) -> set[str]:
     """Heuristica 0-tokens para destacar palavras de impacto e exclamacoes."""
-    scored: list[tuple[int, str]] = []
+    impact_words = get_impact_words(game)
+    best_scores: dict[str, int] = {}
     for w in words:
         raw = str(w["word"]).strip()
-        clean = re.sub(r"[^a-zA-Z0-9áàâãéêíóôõúç]", "", raw).lower()
-        if len(clean) < 3:
+        clean = normalize_token(raw)
+        if len(clean) < 3 and clean not in impact_words:
             continue
         score = 0
-        if clean in _GAMING_IMPACT_WORDS:
+        if clean in impact_words:
             score += 5
         if raw.endswith(("!", "?")):
             score += 3
         if len(clean) >= 7:
             score += 2
-        if score > 0:
-            scored.append((score, clean))
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return {w for _, w in scored[:max_highlights]}
+        if score > best_scores.get(clean, 0):
+            best_scores[clean] = score
+    ordered = sorted(best_scores.items(), key=lambda item: item[1], reverse=True)
+    return {w for w, _ in ordered[:max_highlights]}
 
 
 def _wrap_hook_text(text: str, max_chars_per_line: int = 24) -> str:
@@ -176,7 +164,12 @@ def generate_ass_file(
     """Gera arquivo .ass estilizado (1080x1920) conforme o preset do jogo."""
     output_ass_path.parent.mkdir(parents=True, exist_ok=True)
     active_preset = preset or get_game_preset("generic")
-    highlights = highlight_words if highlight_words is not None else _local_highlight_words(words)
+    raw_highlights = (
+        highlight_words
+        if highlight_words is not None
+        else _local_highlight_words(words, game=active_preset.game)
+    )
+    highlights = {normalize_token(h) for h in raw_highlights if normalize_token(h)}
 
     eff_font = font_family or active_preset.subtitle_font
     eff_size = font_size or active_preset.subtitle_font_size
@@ -255,7 +248,7 @@ def generate_ass_file(
                     tokens_fmt: list[str] = []
                     for j_w, w in enumerate(c_words):
                         tok = w["word"].replace("{", "").replace("}", "")
-                        clean = re.sub(r"[^a-zA-Z0-9áàâãéêíóôõúç]", "", tok).lower()
+                        clean = normalize_token(tok)
                         is_active = j_w == idx_w
                         is_impact = clean in highlights
                         if is_active or is_impact:
@@ -279,7 +272,7 @@ def generate_ass_file(
                 tokens_fmt = []
                 for w in c_words:
                     tok = w["word"].replace("{", "").replace("}", "")
-                    clean = re.sub(r"[^a-zA-Z0-9áàâãéêíóôõúç]", "", tok).lower()
+                    clean = normalize_token(tok)
                     if clean in highlights:
                         hl_tok = tok.upper()
                         if active_preset.subtitle_highlight_italic:
@@ -480,8 +473,13 @@ def sync_and_burn_subtitles(
             language=settings.language,
             word_timestamps=True,
             offset_to_vod=False,
+            initial_prompt=get_whisper_prompt(game, language=settings.language),
+            hotwords=get_whisper_hotwords(game),
         )
-        words = [w for seg in segs for w in (seg.get("words") or [])]
+        words = normalize_gaming_words(
+            [w for seg in segs for w in (seg.get("words") or [])],
+            game=game,
+        )
 
     if not words:
         if has_overlay:
@@ -521,11 +519,14 @@ def sync_and_burn_subtitles(
         update_clip_status(settings.db_path, clip_id, "subtitled", final_path=str(final_mp4))
         return final_mp4
 
-    highlights = _local_highlight_words(words)
+    highlights = _local_highlight_words(words, game=game)
     if use_llm_highlights and llm is not None:
         text = " ".join(str(w["word"]) for w in words)
         guidance = format_agent_guidance(settings.base_dir, "subtitle_sync")
-        sub_prompt = f"Escolha ate 10 palavras de maior impacto para destacar em amarelo:\n{text}"
+        sub_prompt = (
+            f"Jogo/contexto: {game}. Escolha ate 10 palavras de maior impacto (girias, calls, habilidades, "
+            f"abates ou reacoes) para destacar:\n{text}"
+        )
         if guidance:
             sub_prompt = f"{sub_prompt}\n\n{guidance}"
         plan = llm.generate_structured(
@@ -537,7 +538,7 @@ def sync_and_burn_subtitles(
             vod_id=clip.get("vod_id"),
             clip_id=clip_id,
         )
-        highlights.update(w.strip(".,!?:;\"'").lower() for w in plan.highlight_words if w.strip())
+        highlights.update(normalize_token(w) for w in plan.highlight_words if normalize_token(w))
 
     generate_ass_file(
         words,
